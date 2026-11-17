@@ -7,6 +7,24 @@ breaking changes between minor versions until the API surface stabilizes.
 ## [Unreleased]
 
 ### Fixed (gst_bridge)
+- **Recordings played in slow motion, then fast-forward, around every Wi-Fi
+  stall.** Review of Frigate doorbell segments (2026-11-17): frame spacing
+  inside a clip swung between 94 ms and 27 ms for a camera that captures every
+  50 ms, so clips ran at 17 to 28 fps and ffmpeg warned about non-monotonic
+  DTS on re-timing. The smoothing clock averaged arrival intervals over 3 s
+  and pulled toward every arrival, so a one-second stall stretched time and
+  the backlog burst compressed it. The clock now advances one frame interval
+  per frame, measures that interval over 20 s (a stall and its burst cancel
+  out), and follows the minimum-delay envelope of the arrivals with bounded,
+  proportional corrections; an outage with no backlog (> 2 s) is a jump, not
+  minutes of catch-up. `/health` reports `clock_resyncs`.
+- **Frames after a lost keyframe were recorded although nothing can decode
+  them.** One segment held 16 P-frames whose IDR never arrived (frame_num
+  29 → 1): ffmpeg skips them, browser and hardware decoders smear them over
+  the old picture. The bridge now reads `frame_num` from each slice header,
+  drops video from the first jump until the next IDR and asks the camera for
+  a keyframe at once (`frame_gaps`, `gap_frames_dropped` in `/health`;
+  `H264_GAP_GATE=0` turns it off). Anything it cannot parse passes untouched.
 - **A camera that never answers was dialled every 27 s, forever.** Regression
   from the credential-refresh change: the `/start` reuse path reset the
   reconnect counter on every Home Assistant call, so the watchdog's "give up

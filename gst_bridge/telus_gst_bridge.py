@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import faulthandler
 import fcntl
 import hmac
@@ -132,6 +133,9 @@ PAD_SETTLE_MS = int(os.environ.get("PAD_SETTLE_MS", "1500"))
 # the GOP instead of forwarding smeared frames.
 WEBRTC_NACK = _env_flag("WEBRTC_NACK")
 WEBRTC_JITTER_MS = int(os.environ.get("WEBRTC_JITTER_MS", "300"))
+# Drop video frames that follow a lost reference picture until the next
+# keyframe (see _H264Gap). Off = pass everything, as before.
+H264_GAP_GATE = os.environ.get("H264_GAP_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Audio (Opus -> AAC). The camera's Opus is muxed, still encoded, into the same
 # Matroska stream as the video (timestamps from the same jitterbuffer, so A/V
@@ -335,47 +339,215 @@ class _Pll:
     in bursts: several frames within 2 ms, then 200-500 ms of nothing, and
     after a stall a whole second or two of frames at once (measured on the wire
     2026-11-12). Its RTP timestamps are frame-count based at a fixed nominal
-    rate, so they cannot be used either. This tracker outputs
-    pts_n = pts_{n-1} + T, where T is the mean arrival interval over the last
-    `window_ns` of arrivals (time-based, so a burst cannot collapse it), pulls
-    the clock toward the arrival time with gain `k` so it never drifts away
-    from real time, floors each step at a third of the nominal interval (no
-    fast-forward after a burst) and caps it at 4 T (catch-up after a stall is
-    gradual, not a jump).
+    rate, so they cannot be used either.
+
+    What the recordings showed with the first version of this clock (a 3 s
+    mean interval pulled toward each arrival): a one-second Wi-Fi stall
+    stretched the frame spacing to 94 ms and the backlog burst that followed
+    squeezed it to 27 ms, so every stall played back as slow motion followed
+    by several seconds of fast-forward (measured in Frigate segments on
+    2026-11-17: 17 to 28 fps inside clips of a 20 fps camera).
+
+    A stall delays frames; it does not change when they were captured. So the
+    clock here advances by one frame interval T per frame, with T measured
+    over a LONG window (`window_ns`, 20 s) so that a stall and its burst
+    cancel out inside it, and the phase follows the minimum-delay envelope:
+    the frames that crossed the network fastest in the last `env_ns` define
+    where "now" is, the late ones are stamped in the past where they belong.
+    Corrections are bounded (`UP`/`DOWN` of an interval per frame), so
+    playback speed never leaves roughly 0.7x-1.1x while the clock re-locks. A
+    clock that is more than `resync_ns` away from the envelope (a real outage
+    with no backlog) jumps instead: that gap happened.
     """
 
-    def __init__(self, default_interval_ns: int, window_ns: int = 3_000_000_000,
-                 k: float = 0.05, max_lead_ns: int = 1_000_000_000):
+    GAIN = 0.15    # share of the envelope error corrected per frame
+    UP = 0.10      # max speed-up per frame while catching up
+    DOWN = 0.30    # max slow-down per frame while the clock is ahead
+    SHORT_NS = 3_000_000_000   # fallback window when T is clearly stale
+    OFF_NS = 300_000_000       # envelope error that says so
+
+    def __init__(self, default_interval_ns: int, window_ns: int = 20_000_000_000,
+                 env_ns: int = 5_000_000_000, resync_ns: int = 2_000_000_000):
         self.default = default_interval_ns
         self.window_ns = window_ns
-        self.k = k
-        self.max_lead = max_lead_ns
-        self.arrivals: list[int] = []
+        self.env_ns = env_ns
+        self.resync_ns = resync_ns
+        self.arrivals: collections.deque[int] = collections.deque(maxlen=4000)
+        # (arrival, lateness + corrections applied so far): the second term
+        # keeps old entries comparable after the clock has been nudged
+        self.late: collections.deque[tuple[int, float]] = collections.deque(maxlen=1000)
+        self.cum = 0.0
         self.pts: int | None = None
+        self.resyncs = 0
+
+    def _interval(self, window_ns: int) -> float | None:
+        last = self.arrivals[-1]
+        first = None
+        n = 0
+        for a in reversed(self.arrivals):
+            if last - a > window_ns:
+                break
+            first = a
+            n += 1
+        if first is None or n < 10 or last - first < 1_500_000_000:
+            return None
+        return (last - first) / (n - 1)
 
     def update(self, arrival_ns: int) -> int:
         self.arrivals.append(arrival_ns)
-        cutoff = arrival_ns - self.window_ns
-        while len(self.arrivals) > 2 and self.arrivals[0] < cutoff:
-            del self.arrivals[0]
-        if len(self.arrivals) > 600:            # memory bound at silly rates
-            del self.arrivals[: len(self.arrivals) - 600]
         if self.pts is None:
             self.pts = arrival_ns
             return self.pts
-        span = self.arrivals[-1] - self.arrivals[0]
-        if len(self.arrivals) >= 10 and span > 0:
-            interval = span // (len(self.arrivals) - 1)
+        while self.late and self.late[0][0] < arrival_ns - self.env_ns:
+            self.late.popleft()
+        env = (min(v for _, v in self.late) - self.cum) if self.late else 0.0
+        interval = None
+        if abs(env) > self.OFF_NS:
+            # the long-window rate is visibly wrong (the camera changed its
+            # frame rate): trust the recent one until the clock is back
+            interval = self._interval(self.SHORT_NS)
+        if interval is None:
+            interval = self._interval(self.window_ns) or float(self.default)
+        late = arrival_ns - (self.pts + interval)
+        env = min(env, late) if self.late else late
+        floor = max(interval * 0.5, 1_000_000.0)
+        if env > self.resync_ns or late < -self.resync_ns:
+            # outage without a backlog (or a clock far in the future): jump
+            self.resyncs += 1
+            self.late.clear()
+            self.cum = 0.0
+            self.pts = max(self.pts + int(floor), arrival_ns)
+            return self.pts
+        # proportional, so a small error is worked off over several frames
+        # instead of in one visible step; bounded, so a large one cannot
+        # change the playback speed by more than DOWN/UP
+        if env < 0:
+            corr = max(env * self.GAIN, -self.DOWN * interval)   # ahead of reality
         else:
-            interval = self.default
-        step = interval + int(self.k * (arrival_ns - (self.pts + interval)))
-        floor = max(self.default // 3, 1_000_000)
-        step = max(floor, min(step, 4 * interval))
-        pts = self.pts + step
-        if pts > arrival_ns + self.max_lead:     # never run far ahead of reality
-            pts = max(self.pts + floor, arrival_ns + self.max_lead)
-        self.pts = pts
-        return pts
+            corr = min(env * self.GAIN, self.UP * interval)      # behind even the fastest frame
+        self.late.append((arrival_ns, late + self.cum))
+        self.cum += corr
+        self.pts += int(max(interval + corr, floor))
+        return self.pts
+
+
+class _H264Gap:
+    """Detect a lost reference frame from the slice headers.
+
+    When a whole keyframe is lost for good (a Wi-Fi stall longer than the
+    jitter buffer can repair), the P frames that follow are complete,
+    arrive in order and reference a picture the decoder never got. ffmpeg
+    discards them; hardware and browser decoders paint them over the old
+    picture, which is the smearing seen in recordings. frame_num is the
+    standard's own continuity counter: it restarts at 0 on an IDR and steps by
+    one after every reference picture, so a jump means a picture is missing.
+
+    `check()` takes one access unit in AVC framing (4-byte NAL lengths) and
+    returns "idr", "ok", "gap" or None when it cannot tell (no SPS yet, a
+    stream feature this parser does not read). None must be treated as "ok":
+    this is a guard, never a reason to drop video.
+    """
+
+    _HIGH = {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135}
+
+    def __init__(self):
+        self.bits: int | None = None      # log2_max_frame_num
+        self.separate_planes = False
+        self.prev: int | None = None
+        self.prev_ref = True
+
+    class _Bits:
+        def __init__(self, data: bytes):
+            # strip emulation prevention (00 00 03 -> 00 00)
+            self.d = data.replace(b"\x00\x00\x03", b"\x00\x00")
+            self.p = 0
+
+        def u(self, n: int) -> int:
+            v = 0
+            for _ in range(n):
+                byte = self.d[self.p >> 3]          # IndexError = truncated
+                v = (v << 1) | ((byte >> (7 - (self.p & 7))) & 1)
+                self.p += 1
+            return v
+
+        def ue(self) -> int:
+            zeros = 0
+            while self.u(1) == 0:
+                zeros += 1
+                if zeros > 31:
+                    raise ValueError("bad exp-golomb")
+            return (1 << zeros) - 1 + (self.u(zeros) if zeros else 0)
+
+    def parse_sps(self, nal: bytes) -> bool:
+        """Read log2_max_frame_num from an SPS NAL (header byte included)."""
+        try:
+            r = self._Bits(nal[1:])
+            profile = r.u(8)
+            r.u(16)                      # constraint flags + level
+            r.ue()                       # sps id
+            separate = False
+            if profile in self._HIGH:
+                chroma = r.ue()
+                if chroma == 3:
+                    separate = bool(r.u(1))
+                r.ue(); r.ue(); r.u(1)   # bit depths, transform bypass
+                if r.u(1):               # scaling matrix: not parsed here
+                    self.bits = None
+                    return False
+            self.bits = r.ue() + 4
+            self.separate_planes = separate
+            return True
+        except (IndexError, ValueError):
+            self.bits = None
+            return False
+
+    def parse_avcc(self, codec_data: bytes) -> bool:
+        """SPS from an avcC record (what rtph264depay puts in the caps)."""
+        try:
+            if len(codec_data) < 8 or (codec_data[5] & 0x1F) < 1:
+                return False
+            n = (codec_data[6] << 8) | codec_data[7]
+            return self.parse_sps(codec_data[8:8 + n])
+        except IndexError:
+            return False
+
+    def check(self, au: bytes) -> str | None:
+        pos = 0
+        size = len(au)
+        try:
+            while pos + 5 <= size:
+                n = int.from_bytes(au[pos:pos + 4], "big")
+                if n <= 0 or pos + 4 + n > size:
+                    return None
+                head = au[pos + 4]
+                ntype = head & 0x1F
+                if ntype == 7:
+                    self.parse_sps(au[pos + 4:pos + 4 + n])
+                elif ntype in (1, 5):
+                    if ntype == 5:
+                        self.prev, self.prev_ref = 0, True
+                        return "idr"
+                    if self.bits is None:
+                        return None
+                    r = self._Bits(au[pos + 5:pos + 5 + min(n - 1, 48)])
+                    r.ue(); r.ue(); r.ue()          # first_mb, slice_type, pps id
+                    if self.separate_planes:
+                        r.u(2)
+                    num = r.u(self.bits)
+                    ref = bool(head & 0x60)
+                    if self.prev is None:           # nothing to compare with yet
+                        self.prev, self.prev_ref = num, ref
+                        return None
+                    want = (self.prev + (1 if self.prev_ref else 0)) % (1 << self.bits)
+                    if num != want:
+                        self.prev = None            # resynchronise on the next IDR
+                        return "gap"
+                    self.prev, self.prev_ref = num, ref
+                    return "ok"
+                pos += 4 + n
+        except (IndexError, ValueError):
+            return None
+        return None
 
 
 class _Hist:
@@ -438,7 +610,12 @@ class GstSession:
         # interleave (the second handler once saw chain_built with no chain).
         self._pad_lock = threading.Lock()
         self._arrival: dict[int, dict[int, int]] = {}   # ssrc -> {seq: arrival running time (ns)}
-        self._pll = {"video": _Pll(33_000_000), "audio": _Pll(20_000_000)}
+        self._pll = {"video": _Pll(50_000_000), "audio": _Pll(20_000_000)}
+        self._gap = _H264Gap()
+        self._gap_wait = False         # video: dropping until the next IDR
+        self._gap_caps = None          # caps the SPS was last read from
+        self._frame_gaps = 0           # lost reference pictures detected
+        self._gap_dropped = 0          # undecodable AUs dropped because of them
         self._au_no_pts = 0
         self._kf_seen = False          # video: first keyframe passed the gate
         self._pre_kf_dropped = 0       # video AUs dropped before it
@@ -1049,7 +1226,11 @@ class GstSession:
             # untimed buffer reach the muxer as a duplicate timecode.
             self._au_no_pts += 1
             pts = pll.pts if pll.pts is not None else self._running_time()
+        # The clock ticks for every frame the camera sent, including one the
+        # gap gate is about to drop: its capture time passed all the same.
         smooth = pll.update(pts)
+        if kind == "video" and H264_GAP_GATE and self._gap_blocks(pad, buf):
+            return Gst.PadProbeReturn.DROP
         buf.pts = smooth
         buf.dts = smooth
         size = buf.get_size()
@@ -1059,6 +1240,43 @@ class GstSession:
             self.audio_bytes += size
             self.audio_active = True
         return Gst.PadProbeReturn.OK
+
+    def _gap_blocks(self, pad, buf) -> bool:
+        """True when this video AU must not reach the muxer: a reference
+        picture before it was lost, so it cannot be decoded (see _H264Gap).
+        Drops until the next IDR and asks the camera for one. Any doubt
+        (unparsable data, no SPS) lets the frame through."""
+        try:
+            caps = pad.get_current_caps()
+            if caps is not None and (self._gap_caps is None or not caps.is_equal(self._gap_caps)):
+                self._gap_caps = caps
+                cd = caps.get_structure(0).get_value("codec_data")
+                if cd is not None:
+                    self._gap.parse_avcc(cd.extract_dup(0, cd.get_size()))
+            verdict = self._gap.check(buf.extract_dup(0, buf.get_size()))
+        except Exception:  # noqa: BLE001 - a guard must never break the stream
+            _LOG.exception("[%s] frame-gap check failed; letting video through", self.device_id)
+            return False
+        if verdict == "idr":
+            if self._gap_wait:
+                _LOG.info("[%s] keyframe after a lost reference: %d undecodable frames dropped so far",
+                          self.device_id, self._gap_dropped)
+            self._gap_wait = False
+            return False
+        if verdict == "gap" and not self._gap_wait:
+            self._gap_wait = True
+            self._frame_gaps += 1
+            _LOG.warning("[%s] reference picture lost (frame_num jump); dropping until the next keyframe",
+                         self.device_id)
+        if not self._gap_wait:
+            return False
+        self._gap_dropped += 1
+        now = time.monotonic()
+        if now - self._last_kf_request >= 1.0:
+            self._last_kf_request = now
+            pad.send_event(GstVideo.video_event_new_upstream_force_key_unit(
+                Gst.CLOCK_TIME_NONE, True, 0))
+        return True
 
     def _on_mix_out(self, pad, info, _):
         """Mixed, re-encoded audio on its way into the muxer. No audio before
@@ -1393,6 +1611,12 @@ async def handle_health(request: web.Request) -> web.Response:
             "au_without_pts": s._au_no_pts,
             "pre_keyframe_dropped": s._pre_kf_dropped,
             "pre_keyframe_audio_dropped": s._pre_kf_audio_dropped,
+            # lost reference pictures and the undecodable frames dropped
+            # after them (until the next keyframe)
+            "frame_gaps": s._frame_gaps,
+            "gap_frames_dropped": s._gap_dropped,
+            # the presentation clock jumped (outage without a backlog)
+            "clock_resyncs": {k: p.resyncs for k, p in s._pll.items()},
             # which track starved tells a mux stall from a camera outage
             "last_au_age_s": {k: (round(now - t, 1) if t else None)
                               for k, t in s._last_au_ts.items()},

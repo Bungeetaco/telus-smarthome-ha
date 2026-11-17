@@ -454,6 +454,172 @@ class Pll(unittest.TestCase):
         tail = d[-100:]
         self.assertTrue(all(abs(x - 66_666_667) < 0.35 * 66_666_667 for x in tail), tail[:5])
 
+    def test_stall_and_backlog_do_not_change_playback_speed(self):
+        """The fault seen in Frigate clips on 2026-11-17: a ~1 s Wi-Fi stall
+        stretched the spacing to 94 ms and the backlog burst squeezed it to
+        27 ms (slow motion, then fast-forward). A stall delays frames, it does
+        not change when they were captured: the spacing must stay one frame
+        interval throughout."""
+        pll = b._Pll(50_000_000)
+        T = 50_000_000
+        cap = 0; outs = []
+        for i in range(1600):                       # 80 s of a 20 fps camera
+            cap += T
+            arrival = cap + 5_000_000                # prompt delivery
+            if 1000 <= i < 1024:                     # 1.2 s stall: 24 frames
+                arrival = 1024 * T + 5_000_000 + (i - 1000) * 2000   # arrive together
+            outs.append((i, pll.update(arrival)))
+        d = [(i, y - x) for (_, x), (i, y) in zip(outs, outs[1:])]
+        window = [x for i, x in d if 900 <= i < 1200]   # before, during, after
+        worst = max(window, key=lambda x: abs(x - T))
+        self.assertTrue(all(abs(x - T) <= 0.15 * T for x in window),
+                        f"spacing left the +-15% band: {worst / 1e6:.1f} ms")
+        self.assertEqual(pll.resyncs, 0)
+        # and the clock is still on real time afterwards
+        self.assertLess(abs(outs[-1][1] - (cap + 5_000_000)), 0.1e9)
+
+    def test_outage_without_backlog_jumps(self):
+        """A camera that was really gone for 6 s (frames never sent) leaves a
+        6 s hole in the timeline, not minutes of fast-forward to close it."""
+        pll = b._Pll(50_000_000)
+        t = 0
+        for _ in range(400):
+            t += 50_000_000; last = pll.update(t)
+        t += 6_000_000_000
+        first = pll.update(t)
+        self.assertEqual(pll.resyncs, 1)
+        self.assertGreater(first - last, 5_500_000_000)
+        self.assertLess(abs(first - t), 0.1e9)
+
+    def test_lost_frames_are_caught_up_gently(self):
+        """Frames lost for good leave the clock behind; it closes the gap at
+        no more than ~15% above real speed (10% correction plus the rate
+        estimate the missing frames inflate)."""
+        pll = b._Pll(50_000_000)
+        t = 0; outs = []
+        for i in range(1200):
+            t += 50_000_000
+            if 600 <= i < 610:
+                continue                              # ten frames never arrive
+            outs.append(pll.update(t))
+        d = [y - x for x, y in zip(outs, outs[1:])]
+        self.assertTrue(all(0 < x <= 1.15 * 50_000_000 for x in d[500:]), max(d[500:]))
+        self.assertLess(abs(outs[-1] - t), 0.06e9)
+
+
+class H264Gap(unittest.TestCase):
+    """frame_num continuity: a lost keyframe must be noticed, a clean stream
+    and anything unparsable must pass."""
+
+    @staticmethod
+    def _bits(s):
+        s = s + "1" + "0" * ((8 - (len(s) + 1) % 8) % 8)     # rbsp trailing bits
+        return bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+
+    @staticmethod
+    def _ue(v):
+        code = bin(v + 1)[2:]
+        return "0" * (len(code) - 1) + code
+
+    def _sps(self, log2=16, profile=77):
+        body = format(profile, "08b") + "0" * 8 + format(40, "08b") + self._ue(0)
+        if profile == 100:
+            body += self._ue(1) + self._ue(0) + self._ue(0) + "0" + "0"
+        body += self._ue(log2 - 4)
+        return bytes([0x67]) + self._bits(body)
+
+    def _slice(self, frame_num, idr=False, ref=True, log2=16):
+        head = (0x65 if idr else (0x41 if ref else 0x01))
+        body = self._ue(0) + self._ue(0) + self._ue(0) + format(frame_num, f"0{log2}b") + "1010101010"
+        return bytes([head]) + self._bits(body)
+
+    @staticmethod
+    def _au(*nals):
+        return b"".join(len(n).to_bytes(4, "big") + n for n in (b"\x09\xf0",) + nals)
+
+    def test_clean_stream_then_lost_idr(self):
+        g = b._H264Gap()
+        self.assertEqual(g.check(self._au(self._sps(), self._slice(0, idr=True))), "idr")
+        for n in range(1, 30):
+            self.assertEqual(g.check(self._au(self._slice(n))), "ok", n)
+        # the next GOP's IDR is lost: frame_num restarts at 1 without it
+        self.assertEqual(g.check(self._au(self._slice(1))), "gap")
+        self.assertIsNone(g.check(self._au(self._slice(2))), "no reference point until an IDR")
+        self.assertEqual(g.check(self._au(self._slice(0, idr=True))), "idr")
+        self.assertEqual(g.check(self._au(self._slice(1))), "ok")
+
+    def test_lost_p_frame_and_wraparound(self):
+        g = b._H264Gap()
+        g.check(self._au(self._sps(log2=4), self._slice(0, idr=True, log2=4)))
+        for n in list(range(1, 16)) + [0, 1, 2]:           # wraps at 16
+            self.assertEqual(g.check(self._au(self._slice(n, log2=4))), "ok", n)
+        self.assertEqual(g.check(self._au(self._slice(4, log2=4))), "gap")   # 3 missing
+
+    def test_non_reference_frames_do_not_advance(self):
+        g = b._H264Gap()
+        g.check(self._au(self._sps(), self._slice(0, idr=True)))
+        self.assertEqual(g.check(self._au(self._slice(1, ref=False))), "ok")
+        self.assertEqual(g.check(self._au(self._slice(1))), "ok")           # same number again
+        self.assertEqual(g.check(self._au(self._slice(2))), "ok")
+
+    def test_sps_from_avcc_and_high_profile(self):
+        g = b._H264Gap()
+        sps = self._sps(log2=10, profile=100)
+        avcc = bytes([1, 100, 0, 40, 0xFF, 0xE1]) + len(sps).to_bytes(2, "big") + sps + bytes([1, 0, 1, 0x68])
+        self.assertTrue(g.parse_avcc(avcc))
+        self.assertEqual(g.bits, 10)
+        self.assertEqual(g.check(self._au(self._slice(0, idr=True, log2=10))), "idr")
+        self.assertEqual(g.check(self._au(self._slice(1, log2=10))), "ok")
+        self.assertEqual(g.check(self._au(self._slice(3, log2=10))), "gap")
+
+    def test_unknown_or_broken_input_is_never_a_gap(self):
+        g = b._H264Gap()
+        self.assertIsNone(g.check(self._au(self._slice(5))), "no SPS yet")
+        g.check(self._au(self._sps(), self._slice(0, idr=True)))
+        for junk in (b"", b"\x00", b"\x00\x00\x00\x09\x41", b"\xff" * 40,
+                     (10).to_bytes(4, "big") + b"\x41\x00"):
+            self.assertIsNone(g.check(junk), junk[:8])
+        self.assertFalse(b._H264Gap().parse_sps(b"\x67\x4d"))
+
+
+class GapGate(unittest.TestCase):
+    """The session drops undecodable frames after a gap, asks for a keyframe,
+    and lets everything through again from the IDR."""
+
+    class _Pad:
+        def __init__(self):
+            self.events = 0
+
+        def get_current_caps(self):
+            return None
+
+        def send_event(self, _ev):
+            self.events += 1
+            return True
+
+    def _buf(self, data):
+        return Gst.Buffer.new_wrapped(data)
+
+    def test_drop_until_idr(self):
+        h = H264Gap()
+        s = mk()
+        pad = self._Pad()
+        seq = [h._au(h._sps(), h._slice(0, idr=True))] + [h._au(h._slice(n)) for n in (1, 2)]
+        self.assertEqual([s._gap_blocks(pad, self._buf(x)) for x in seq], [False, False, False])
+        lost = [h._au(h._slice(n)) for n in (1, 2, 3)]       # IDR of the next GOP lost
+        self.assertEqual([s._gap_blocks(pad, self._buf(x)) for x in lost], [True, True, True])
+        self.assertEqual((s._frame_gaps, s._gap_dropped), (1, 3))
+        self.assertEqual(pad.events, 1, "one keyframe request per second, not per frame")
+        after = [h._au(h._slice(0, idr=True)), h._au(h._slice(1))]
+        self.assertEqual([s._gap_blocks(pad, self._buf(x)) for x in after], [False, False])
+        self.assertFalse(s._gap_wait)
+
+    def test_unparsable_frames_pass(self):
+        s = mk()
+        pad = self._Pad()
+        self.assertFalse(s._gap_blocks(pad, self._buf(b"\xde\xad\xbe\xef" * 8)))
+        self.assertEqual(s._frame_gaps, 0)
+
 
 class LiveConfig(unittest.TestCase):
     PAYLOAD = {"liveConfig": {"data": {
