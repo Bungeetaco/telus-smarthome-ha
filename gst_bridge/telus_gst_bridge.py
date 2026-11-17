@@ -533,6 +533,25 @@ class _H264Gap:
         except IndexError:
             return False
 
+    @staticmethod
+    def has_idr(au: bytes) -> bool | None:
+        """Does this access unit (AVC framing) carry an IDR slice? None when
+        it holds no slice at all or cannot be walked."""
+        pos = 0
+        size = len(au)
+        seen_slice = False
+        while pos + 5 <= size:
+            n = int.from_bytes(au[pos:pos + 4], "big")
+            if n <= 0 or pos + 4 + n > size:
+                return None
+            ntype = au[pos + 4] & 0x1F
+            if ntype == 5:
+                return True
+            if ntype == 1:
+                seen_slice = True
+            pos += 4 + n
+        return False if seen_slice else None
+
     def check(self, au: bytes) -> str | None:
         pos = 0
         size = len(au)
@@ -638,6 +657,8 @@ class GstSession:
         self._gap_caps = None          # caps the SPS was last read from
         self._frame_gaps = 0           # lost reference pictures detected
         self._gap_dropped = 0          # undecodable AUs dropped because of them
+        self._mix_out_span = [None, None]   # first / last audio PTS into the muxer
+        self._mix_out_n = 0
         # last (arrival, stamped) pairs per track, for GET /debug/clock: the
         # only way to judge the clock against what really arrived
         self._clock_trace = {"video": collections.deque(maxlen=CLOCK_TRACE_LEN),
@@ -790,6 +811,19 @@ class GstSession:
         self._pads = {}
         _LOG.info("[%s] session torn down (video drops=%d, audio drops=%d)",
                   self.device_id, self.video_drops, self.audio_drops)
+        if 0 < len(self._clock_trace["video"]) < 400:
+            # A session that died young: say what it stamped, relative to the
+            # first video arrival, so a start-up failure can be read from the log.
+            v = list(self._clock_trace["video"])[:30]
+            a = list(self._clock_trace["audio"])[:30]
+            t0 = v[0][0]
+            ms = lambda x: round((x - t0) / 1e6)     # noqa: E731
+            _LOG.info("[%s] short session: kf_seen=%s pre_kf_dropped=%d gaps=%d gap_dropped=%d "
+                      "video_bytes=%d audio_bytes=%d mix_out=%s video(arrival,stamp ms)=%s audio=%s",
+                      self.device_id, self._kf_seen, self._pre_kf_dropped, self._frame_gaps,
+                      self._gap_dropped, self.video_bytes, self.audio_bytes,
+                      [ms(x) if x is not None else None for x in self._mix_out_span] + [self._mix_out_n],
+                      [(ms(x), ms(y)) for x, y in v], [(ms(x), ms(y)) for x, y in a])
 
     # ---- thread entry ----
     def _run(self):
@@ -1224,7 +1258,13 @@ class GstSession:
         buf = info.get_buffer()
         self._last_au_ts[kind] = time.time()
         if kind == "video" and not self._kf_seen:
-            if buf.has_flags(Gst.BufferFlags.DELTA_UNIT):
+            # The buffer flag alone is not enough: rtph264depay also clears
+            # DELTA_UNIT for an access unit that merely carries SPS/PPS, and a
+            # session that opened on such a unit followed by P-frames gave
+            # ffmpeg no picture size (four cold starts in a row, 2026-11-17).
+            # Only an IDR slice opens the stream.
+            if (buf.has_flags(Gst.BufferFlags.DELTA_UNIT)
+                    or _H264Gap.has_idr(buf.extract_dup(0, buf.get_size())) is False):
                 # The camera does not start a session on an IDR, and
                 # rtph264depay's wait-for-keyframe only applies after packet
                 # loss. Mid-GOP frames are useless to the decoder and, in an
@@ -1316,6 +1356,11 @@ class GstSession:
         if not self._kf_seen:
             self._pre_kf_audio_dropped += 1
             return Gst.PadProbeReturn.DROP
+        pts = info.get_buffer().pts
+        if self._mix_out_span[0] is None:
+            self._mix_out_span[0] = pts
+        self._mix_out_span[1] = pts
+        self._mix_out_n += 1
         return Gst.PadProbeReturn.OK
 
     def _on_video_overrun(self, queue):

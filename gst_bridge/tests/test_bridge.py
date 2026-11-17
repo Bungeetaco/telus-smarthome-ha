@@ -637,6 +637,42 @@ class GapGate(unittest.TestCase):
         self.assertFalse(s._gap_blocks(pad, self._buf(b"\xde\xad\xbe\xef" * 8)))
         self.assertEqual(s._frame_gaps, 0)
 
+    def test_stream_opens_only_on_a_real_idr(self):
+        """rtph264depay clears DELTA_UNIT for an access unit that merely
+        carried SPS/PPS. A session that opened on such a unit plus P-frames
+        gave ffmpeg audio and no picture size, and died (four cold starts in a
+        row on 2026-11-17). The start gate must look for the IDR slice."""
+        h = H264Gap()
+        s = mk()
+        pad = self._Pad()
+
+        class Info:
+            def __init__(self, buf):
+                self.buf = buf
+
+            def get_buffer(self):
+                return self.buf
+
+        def feed(data, delta, pts):
+            buf = self._buf(data)
+            buf.pts = pts
+            if delta:
+                buf.set_flags(Gst.BufferFlags.DELTA_UNIT)
+            return s._on_au(pad, Info(buf), "video")
+
+        fake_key = h._au(h._slice(7))               # flagged key, holds a P slice
+        self.assertEqual(feed(fake_key, False, 1_000_000_000), Gst.PadProbeReturn.DROP)
+        self.assertFalse(s._kf_seen)
+        self.assertEqual(feed(h._au(h._slice(8)), True, 1_050_000_000), Gst.PadProbeReturn.DROP)
+        self.assertEqual(pad.events, 1, "a keyframe must have been requested")
+        idr = h._au(h._sps(), h._slice(0, idr=True))
+        self.assertEqual(feed(idr, False, 1_100_000_000), Gst.PadProbeReturn.OK)
+        self.assertTrue(s._kf_seen)
+        self.assertEqual(s._pre_kf_dropped, 2)
+        self.assertIs(b._H264Gap.has_idr(idr), True)
+        self.assertIs(b._H264Gap.has_idr(fake_key), False)
+        self.assertIsNone(b._H264Gap.has_idr(b"\x00\x00\x00\x02\x09\xf0"), "no slice: cannot tell")
+
 
 class LiveConfig(unittest.TestCase):
     PAYLOAD = {"liveConfig": {"data": {
