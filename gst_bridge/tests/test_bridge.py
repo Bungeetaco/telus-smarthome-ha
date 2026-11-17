@@ -544,9 +544,10 @@ class Pll(unittest.TestCase):
         pll = b._Pll(50_000_000)
         t = 1_000_000_000
         outs = [pll.update(t)]
-        for _ in range(40):                           # opening backlog
-            t += 500_000; outs.append(pll.update(t))
-        self.assertLessEqual(outs[-1] - t, 40 * 17_000_000, (outs[-1] - t) / 1e6)
+        for _ in range(200):                          # opening backlog (pre-roll)
+            t += 100_000; outs.append(pll.update(t))
+        self.assertLessEqual(outs[-1] - t, 250_000_000, (outs[-1] - t) / 1e6)
+        self.assertEqual(pll.resyncs, 0, "a start-up backlog is not an outage")
         self.assertTrue(all(y > x for x, y in zip(outs, outs[1:])), "not monotonic")
         for _ in range(400):                          # then live at 20 fps
             t += 50_000_000; out = pll.update(t)

@@ -433,8 +433,15 @@ class _Pll:
         late = arrival_ns - (self.pts + interval)
         env = min(env, late) if self.late else late
         floor = max(interval * 0.5, 1_000_000.0)
-        if env > self.resync_ns or late < -self.resync_ns:
-            # outage without a backlog (or a clock far in the future): jump
+        if late < -self.resync_ns:
+            # The clock is seconds in the future. It cannot go back, and a
+            # jump forward would make it worse (this branch once fired on 258
+            # frames in a row after a cold start, each adding half an
+            # interval): mark time until reality catches up.
+            self.pts += 1_000_000
+            return self.pts
+        if env > self.resync_ns:
+            # outage without a backlog: that gap happened, jump over it
             self.resyncs += 1
             self.late.clear()
             self.cum = 0.0
@@ -453,13 +460,14 @@ class _Pll:
         if ahead > 0 and measured is None:
             # A frame cannot have been captured after it arrived. While the
             # rate is still unknown this is enforced hard: the backlog a camera
-            # sends when a session opens (a second or more of frames at once)
-            # was otherwise stamped a full default interval apart, the video
-            # ran seconds ahead of the audio and ffmpeg's start-up probe gave
-            # up (two cold starts in a row, 2026-11-17). Once the rate is
-            # measured the bounded correction above does the same job without
-            # a visible step.
-            step = max(step - ahead, interval / 3, 1_000_000.0)
+            # sends when a session opens is its pre-roll, several seconds of
+            # frames within milliseconds after a cold start. Stamped even a
+            # third of an interval apart it put the clock two seconds ahead of
+            # the audio (2026-11-17), so it is squeezed to 1 ms steps: a blip
+            # of fast-forward, then live. Once the rate is measured the
+            # bounded correction above does the same job without a visible
+            # step.
+            step = max(step - ahead, 1_000_000.0)
         self.late.append((arrival_ns, late + self.cum))
         self.cum += step - interval
         self.pts += int(step)
