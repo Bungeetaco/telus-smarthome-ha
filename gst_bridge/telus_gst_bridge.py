@@ -133,6 +133,7 @@ PAD_SETTLE_MS = int(os.environ.get("PAD_SETTLE_MS", "1500"))
 # the GOP instead of forwarding smeared frames.
 WEBRTC_NACK = _env_flag("WEBRTC_NACK")
 WEBRTC_JITTER_MS = int(os.environ.get("WEBRTC_JITTER_MS", "300"))
+CLOCK_TRACE_LEN = int(os.environ.get("CLOCK_TRACE_LEN", "12000"))   # ~7 min of video
 # Drop video frames that follow a lost reference picture until the next
 # keyframe (see _H264Gap). Off = pass everything, as before.
 H264_GAP_GATE = os.environ.get("H264_GAP_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -616,6 +617,10 @@ class GstSession:
         self._gap_caps = None          # caps the SPS was last read from
         self._frame_gaps = 0           # lost reference pictures detected
         self._gap_dropped = 0          # undecodable AUs dropped because of them
+        # last (arrival, stamped) pairs per track, for GET /debug/clock: the
+        # only way to judge the clock against what really arrived
+        self._clock_trace = {"video": collections.deque(maxlen=CLOCK_TRACE_LEN),
+                             "audio": collections.deque(maxlen=CLOCK_TRACE_LEN)}
         self._au_no_pts = 0
         self._kf_seen = False          # video: first keyframe passed the gate
         self._pre_kf_dropped = 0       # video AUs dropped before it
@@ -1229,6 +1234,7 @@ class GstSession:
         # The clock ticks for every frame the camera sent, including one the
         # gap gate is about to drop: its capture time passed all the same.
         smooth = pll.update(pts)
+        self._clock_trace[kind].append((pts, smooth))
         if kind == "video" and H264_GAP_GATE and self._gap_blocks(pad, buf):
             return Gst.PadProbeReturn.DROP
         buf.pts = smooth
@@ -1579,6 +1585,21 @@ async def handle_stop(request: web.Request) -> web.Response:
     return web.json_response({"stopped": bool(sess)})
 
 
+async def handle_debug_clock(request: web.Request) -> web.Response:
+    """The last CLOCK_TRACE_LEN (arrival_ns, stamped_ns) pairs of one track:
+    what the smoothing clock was given and what it answered. Token-protected
+    like the session endpoints."""
+    if not authorized(request):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    sess = SESSIONS.get(request.match_info["device_id"])
+    if sess is None:
+        return web.json_response({"ok": False, "error": "no such session"}, status=404)
+    kind = request.query.get("kind", "video")
+    if kind not in sess._clock_trace:
+        return web.json_response({"ok": False, "error": "kind must be video or audio"}, status=400)
+    return web.json_response({"ok": True, "kind": kind, "pairs": list(sess._clock_trace[kind])})
+
+
 async def handle_health(request: web.Request) -> web.Response:
     """200 while the service itself is sound. 503 (so the Docker healthcheck
     fires) only for process sickness a restart would cure: the watchdog thread
@@ -1655,6 +1676,7 @@ def make_app() -> web.Application:
     app.router.add_post("/session/{device_id}/start", handle_start)
     app.router.add_post("/session/{device_id}/stop", handle_stop)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/debug/clock/{device_id}", handle_debug_clock)
     return app
 
 
