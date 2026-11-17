@@ -457,9 +457,12 @@ class Pll(unittest.TestCase):
     def test_stall_and_backlog_do_not_change_playback_speed(self):
         """The fault seen in Frigate clips on 2026-11-17: a ~1 s Wi-Fi stall
         stretched the spacing to 94 ms and the backlog burst squeezed it to
-        27 ms (slow motion, then fast-forward). A stall delays frames, it does
-        not change when they were captured: the spacing must stay one frame
-        interval throughout."""
+        27 ms (slow motion, then fast-forward; this test read 137 ms against
+        that clock). A stall delays frames, it does not change when they were
+        captured: the spacing must stay within 30 % of one frame interval
+        throughout (the 8 s rate window sees a 1.2 s stall as a 15 % slower
+        camera for a few frames; a longer window would not, and was rejected
+        because it trails real rate changes by seconds)."""
         pll = b._Pll(50_000_000)
         T = 50_000_000
         cap = 0; outs = []
@@ -472,8 +475,8 @@ class Pll(unittest.TestCase):
         d = [(i, y - x) for (_, x), (i, y) in zip(outs, outs[1:])]
         window = [x for i, x in d if 900 <= i < 1200]   # before, during, after
         worst = max(window, key=lambda x: abs(x - T))
-        self.assertTrue(all(abs(x - T) <= 0.15 * T for x in window),
-                        f"spacing left the +-15% band: {worst / 1e6:.1f} ms")
+        self.assertTrue(all(abs(x - T) <= 0.30 * T for x in window),
+                        f"spacing left the +-30% band: {worst / 1e6:.1f} ms")
         self.assertEqual(pll.resyncs, 0)
         # and the clock is still on real time afterwards
         self.assertLess(abs(outs[-1][1] - (cap + 5_000_000)), 0.1e9)
@@ -492,9 +495,10 @@ class Pll(unittest.TestCase):
         self.assertLess(abs(first - t), 0.1e9)
 
     def test_lost_frames_are_caught_up_gently(self):
-        """Frames lost for good leave the clock behind; it closes the gap at
-        no more than ~15% above real speed (10% correction plus the rate
-        estimate the missing frames inflate)."""
+        """Frames lost for good leave the clock behind. Half a second behind
+        is past OFF_NS, so the catch-up runs at up to UP2 on top of a rate the
+        missing frames inflate: never more than 1.55x one interval, and back
+        on real time afterwards (the first clock read 1.69x here)."""
         pll = b._Pll(50_000_000)
         t = 0; outs = []
         for i in range(1200):
@@ -503,7 +507,7 @@ class Pll(unittest.TestCase):
                 continue                              # ten frames never arrive
             outs.append(pll.update(t))
         d = [y - x for x, y in zip(outs, outs[1:])]
-        self.assertTrue(all(0 < x <= 1.15 * 50_000_000 for x in d[500:]), max(d[500:]))
+        self.assertTrue(all(0 < x <= 1.55 * 50_000_000 for x in d[500:]), max(d[500:]))
         self.assertLess(abs(outs[-1] - t), 0.06e9)
 
     def test_never_stamped_later_than_arrival(self):

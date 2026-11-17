@@ -14,15 +14,19 @@ breaking changes between minor versions until the API surface stabilizes.
   non-monotonic DTS on re-timing. The smoothing clock averaged arrival
   intervals over 3 s and pulled toward every arrival, so a one-second stall
   stretched time and the backlog burst compressed it. The clock now advances
-  one frame interval per frame, measures that interval over 20 s (a stall and
-  its burst cancel out; a real rate change, which this camera also makes,
-  switches to a 3 s window), and follows the minimum-delay envelope of the
+  one frame interval per frame, measures that interval over 8 s (a stall and
+  its burst mostly cancel out), and follows the minimum-delay envelope of the
   arrivals with bounded, proportional corrections; an outage with no backlog
-  (> 2 s) is a jump, not minutes of catch-up. Replaying a 142 s arrival trace
-  from the live bridge through both clocks: video speed 0.44x-2.51x before,
-  0.65x-1.34x after (frames more than 50 % off: 2.3 % → 0); audio 0.39x-2.73x
-  → 0.72x-1.27x. `/health` reports `clock_resyncs`; `GET /debug/clock/{id}`
-  (token) returns the clock's last inputs and outputs for such a replay.
+  (> 2 s) is a jump, not minutes of catch-up. The camera also changes its own
+  frame rate (10 to 30 fps within seconds), so the window sizes are a trade
+  between steady speed and trailing a rate change; they were picked by
+  replaying two real arrival traces from the live bridge through a parameter
+  sweep. Against the old clock: video frames more than 50 % off speed
+  2.3-2.9 % → 0.6-1.9 %, audio 9 % → 0; the cost is on-time video frames
+  stamped up to 0.7-1.0 s late for 1 % of the time (was 0.4 s) while a rate
+  change is absorbed. `/health` reports `clock_resyncs`;
+  `GET /debug/clock/{id}` (token) returns the clock's last inputs and outputs
+  for such a replay.
 - **A session could open on P-frames and die in its first second.** The start
   gate trusted the buffer's keyframe flag, which `rtph264depay` also sets for
   an access unit that only carries SPS/PPS; ffmpeg then saw a second of audio

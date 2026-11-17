@@ -351,25 +351,36 @@ class _Pll:
 
     A stall delays frames; it does not change when they were captured. So the
     clock here advances by one frame interval T per frame, with T measured
-    over a LONG window (`window_ns`, 20 s) so that a stall and its burst
-    cancel out inside it, and the phase follows the minimum-delay envelope:
-    the frames that crossed the network fastest in the last `env_ns` define
-    where "now" is, the late ones are stamped in the past where they belong.
-    Corrections are bounded (`UP`/`DOWN` of an interval per frame), so
-    playback speed never leaves roughly 0.7x-1.1x while the clock re-locks. A
-    clock that is more than `resync_ns` away from the envelope (a real outage
-    with no backlog) jumps instead: that gap happened.
+    over `window_ns` (8 s: a stall and its burst mostly cancel out inside it),
+    and the phase follows the minimum-delay envelope: the frames that crossed
+    the network fastest in the last `env_ns` define where "now" is, the late
+    ones are stamped in the past where they belong. Corrections are bounded
+    (`UP`/`DOWN` of an interval per frame). A clock more than `resync_ns` away
+    from the envelope (a real outage with no backlog) jumps: that gap happened.
+
+    The camera also changes its frame rate on its own (10 to 30 fps within a
+    second or two, seen live), and then T is stale: the envelope error passes
+    `OFF_NS`, T comes from the last `SHORT_NS` instead and the catch-up bound
+    rises to `UP2`. The window sizes are a trade between steady speed and how
+    far the clock may trail a rate change; they were chosen by replaying two
+    real arrival traces (GET /debug/clock) through a parameter sweep: against
+    the first clock, frames more than 50 % off speed fell from 2.3-2.9 % to
+    0.6-1.9 % (video) and 9 % to 0 (audio), at the price of on-time video
+    frames being stamped up to ~0.7-1.0 s late for 1 % of the time (was 0.4 s)
+    while a rate change is absorbed. A 20 s / 5 s clock was steadier still and
+    trailed by 2.1 s; shorter ones wobbled more.
     """
 
     GAIN = 0.15    # share of the envelope error corrected per frame
     UP = 0.10      # max speed-up per frame while catching up
+    UP2 = 0.25     # ... once the clock is more than OFF_NS behind
     DOWN = 0.30    # max slow-down per frame while the clock is ahead
     SHORT_NS = 3_000_000_000   # fallback window when T is clearly stale
     OFF_NS = 300_000_000       # envelope error that says so
     SKIP_NS = 500_000_000      # opening backlog: stamped, not used for the rate
 
-    def __init__(self, default_interval_ns: int, window_ns: int = 20_000_000_000,
-                 env_ns: int = 5_000_000_000, resync_ns: int = 2_000_000_000):
+    def __init__(self, default_interval_ns: int, window_ns: int = 8_000_000_000,
+                 env_ns: int = 1_500_000_000, resync_ns: int = 2_000_000_000):
         self.default = default_interval_ns
         self.window_ns = window_ns
         self.env_ns = env_ns
@@ -434,7 +445,8 @@ class _Pll:
         if env < 0:
             corr = max(env * self.GAIN, -self.DOWN * interval)   # ahead of reality
         else:
-            corr = min(env * self.GAIN, self.UP * interval)      # behind even the fastest frame
+            up = self.UP2 if env > self.OFF_NS else self.UP
+            corr = min(env * self.GAIN, up * interval)           # behind even the fastest frame
         step = max(interval + corr, floor)
         ahead = self.pts + step - arrival_ns
         if ahead > 0 and measured is None:
