@@ -33,6 +33,12 @@ breaking changes between minor versions until the API surface stabilizes.
   and no picture size ("Could not find codec parameters"), and the watchdog
   had to reconnect. The gate now waits for an IDR slice. A session that ends
   within its first 400 frames logs what it stamped.
+- **The first session after the bridge had been down for a while always
+  failed once.** The mixer runs behind the video, so when the opening
+  keyframe passed it released up to 2.7 s of audio stamped before it; ffmpeg
+  read that audio first and alone and gave up on the picture. Audio older
+  than the opening keyframe no longer enters the muxer; cold starts come up
+  on the first attempt.
 - **Frames after a lost keyframe were recorded although nothing can decode
   them.** One segment held 16 P-frames whose IDR never arrived (frame_num
   29 → 1): ffmpeg skips them, browser and hardware decoders smear them over

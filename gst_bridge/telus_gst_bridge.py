@@ -133,6 +133,7 @@ PAD_SETTLE_MS = int(os.environ.get("PAD_SETTLE_MS", "1500"))
 # the GOP instead of forwarding smeared frames.
 WEBRTC_NACK = _env_flag("WEBRTC_NACK")
 WEBRTC_JITTER_MS = int(os.environ.get("WEBRTC_JITTER_MS", "300"))
+AUDIO_LEAD_NS = 100_000_000   # audio may precede the opening keyframe by this much
 CLOCK_TRACE_LEN = int(os.environ.get("CLOCK_TRACE_LEN", "12000"))   # ~7 min of video
 # Drop video frames that follow a lost reference picture until the next
 # keyframe (see _H264Gap). Off = pass everything, as before.
@@ -670,6 +671,7 @@ class GstSession:
         self._frame_gaps = 0           # lost reference pictures detected
         self._gap_dropped = 0          # undecodable AUs dropped because of them
         self._mix_out_span = [None, None]   # first / last audio PTS into the muxer
+        self._first_video_pts = None        # stamp of the keyframe that opened the stream
         self._mix_out_n = 0
         # last (arrival, stamped) pairs per track, for GET /debug/clock: the
         # only way to judge the clock against what really arrived
@@ -1308,6 +1310,8 @@ class GstSession:
         # gap gate is about to drop: its capture time passed all the same.
         smooth = pll.update(pts)
         self._clock_trace[kind].append((pts, smooth))
+        if kind == "video" and self._first_video_pts is None:
+            self._first_video_pts = smooth
         if kind == "video" and H264_GAP_GATE and self._gap_blocks(pad, buf):
             return Gst.PadProbeReturn.DROP
         buf.pts = smooth
@@ -1369,6 +1373,15 @@ class GstSession:
             self._pre_kf_audio_dropped += 1
             return Gst.PadProbeReturn.DROP
         pts = info.get_buffer().pts
+        # ... and none that is OLDER than that keyframe. The mixer runs
+        # AUDIO_MIX_LATENCY_MS (and at a cold start more) behind the video, so
+        # the moment the keyframe passes it is still holding audio from before
+        # it; released, that audio left the muxer first and alone, 2.7 s of it
+        # on 2026-11-17, and the probe closed without a picture all the same.
+        first = self._first_video_pts
+        if first is not None and pts != Gst.CLOCK_TIME_NONE and pts < first - AUDIO_LEAD_NS:
+            self._pre_kf_audio_dropped += 1
+            return Gst.PadProbeReturn.DROP
         if self._mix_out_span[0] is None:
             self._mix_out_span[0] = pts
         self._mix_out_span[1] = pts

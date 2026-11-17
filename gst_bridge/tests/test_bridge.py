@@ -392,6 +392,32 @@ class MediaChain(unittest.TestCase):
         self.assertEqual(dropped, 0)
         self.assertGreaterEqual(passed, 25)
 
+    def test_audio_older_than_the_opening_keyframe_is_held_back(self):
+        """The mixer runs behind the video, so when the keyframe passes it
+        still holds audio from BEFORE it. Released, 2.7 s of that left the
+        muxer first and alone at a cold start (2026-11-17) and ffmpeg's probe
+        closed without a picture. Audio older than the first video stamp
+        (minus AUDIO_LEAD_NS) never enters the muxer."""
+        sess = mk()
+        sess._kf_seen = True
+        sess._first_video_pts = 5_000_000_000
+
+        class Info:
+            def __init__(self, pts):
+                self.buf = Gst.Buffer.new_wrapped(b"\x00" * 8)
+                self.buf.pts = pts
+
+            def get_buffer(self):
+                return self.buf
+
+        verdicts = [sess._on_mix_out(None, Info(p), None) for p in
+                    (2_300_000_000, 4_000_000_000, 4_899_000_000,      # before the keyframe
+                     4_900_000_000, 5_000_000_000, 5_020_000_000)]     # within the lead / after
+        D, OK = Gst.PadProbeReturn.DROP, Gst.PadProbeReturn.OK
+        self.assertEqual(verdicts, [D, D, D, OK, OK, OK])
+        self.assertEqual(sess._pre_kf_audio_dropped, 3)
+        self.assertEqual(sess._mix_out_span[0], 4_900_000_000)
+
     def test_build_chain_strings(self):
         self.assertIn("fd=7", b.build_chain(7, False))
         self.assertNotIn("rtpopusdepay", b.build_chain(7, False))
