@@ -366,6 +366,7 @@ class _Pll:
     DOWN = 0.30    # max slow-down per frame while the clock is ahead
     SHORT_NS = 3_000_000_000   # fallback window when T is clearly stale
     OFF_NS = 300_000_000       # envelope error that says so
+    SKIP_NS = 500_000_000      # opening backlog: stamped, not used for the rate
 
     def __init__(self, default_interval_ns: int, window_ns: int = 20_000_000_000,
                  env_ns: int = 5_000_000_000, resync_ns: int = 2_000_000_000):
@@ -379,9 +380,12 @@ class _Pll:
         self.late: collections.deque[tuple[int, float]] = collections.deque(maxlen=1000)
         self.cum = 0.0
         self.pts: int | None = None
+        self.t0 = 0
         self.resyncs = 0
 
     def _interval(self, window_ns: int) -> float | None:
+        if not self.arrivals:
+            return None
         last = self.arrivals[-1]
         first = None
         n = 0
@@ -395,10 +399,14 @@ class _Pll:
         return (last - first) / (n - 1)
 
     def update(self, arrival_ns: int) -> int:
-        self.arrivals.append(arrival_ns)
         if self.pts is None:
-            self.pts = arrival_ns
+            self.pts = self.t0 = arrival_ns
             return self.pts
+        # The backlog a camera sends when a session opens is not rate
+        # information: counted, it made the measured interval too short for
+        # the whole window and left the clock half a second behind.
+        if arrival_ns - self.t0 >= self.SKIP_NS:
+            self.arrivals.append(arrival_ns)
         while self.late and self.late[0][0] < arrival_ns - self.env_ns:
             self.late.popleft()
         env = (min(v for _, v in self.late) - self.cum) if self.late else 0.0
@@ -407,8 +415,9 @@ class _Pll:
             # the long-window rate is visibly wrong (the camera changed its
             # frame rate): trust the recent one until the clock is back
             interval = self._interval(self.SHORT_NS)
+        measured = self._interval(self.window_ns)
         if interval is None:
-            interval = self._interval(self.window_ns) or float(self.default)
+            interval = measured or float(self.default)
         late = arrival_ns - (self.pts + interval)
         env = min(env, late) if self.late else late
         floor = max(interval * 0.5, 1_000_000.0)
@@ -426,9 +435,21 @@ class _Pll:
             corr = max(env * self.GAIN, -self.DOWN * interval)   # ahead of reality
         else:
             corr = min(env * self.GAIN, self.UP * interval)      # behind even the fastest frame
+        step = max(interval + corr, floor)
+        ahead = self.pts + step - arrival_ns
+        if ahead > 0 and measured is None:
+            # A frame cannot have been captured after it arrived. While the
+            # rate is still unknown this is enforced hard: the backlog a camera
+            # sends when a session opens (a second or more of frames at once)
+            # was otherwise stamped a full default interval apart, the video
+            # ran seconds ahead of the audio and ffmpeg's start-up probe gave
+            # up (two cold starts in a row, 2026-11-17). Once the rate is
+            # measured the bounded correction above does the same job without
+            # a visible step.
+            step = max(step - ahead, interval / 3, 1_000_000.0)
         self.late.append((arrival_ns, late + self.cum))
-        self.cum += corr
-        self.pts += int(max(interval + corr, floor))
+        self.cum += step - interval
+        self.pts += int(step)
         return self.pts
 
 

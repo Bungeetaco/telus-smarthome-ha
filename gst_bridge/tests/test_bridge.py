@@ -506,6 +506,23 @@ class Pll(unittest.TestCase):
         self.assertTrue(all(0 < x <= 1.15 * 50_000_000 for x in d[500:]), max(d[500:]))
         self.assertLess(abs(outs[-1] - t), 0.06e9)
 
+    def test_never_stamped_later_than_arrival(self):
+        """A frame cannot have been captured after it arrived. The backlog a
+        camera sends when a session opens (40 frames at once, rate unknown)
+        once ran the video clock two seconds ahead of the audio and ffmpeg's
+        start-up probe gave up on the stream (two cold starts, 2026-11-17)."""
+        pll = b._Pll(50_000_000)
+        t = 1_000_000_000
+        outs = [pll.update(t)]
+        for _ in range(40):                           # opening backlog
+            t += 500_000; outs.append(pll.update(t))
+        self.assertLessEqual(outs[-1] - t, 40 * 17_000_000, (outs[-1] - t) / 1e6)
+        self.assertTrue(all(y > x for x, y in zip(outs, outs[1:])), "not monotonic")
+        for _ in range(400):                          # then live at 20 fps
+            t += 50_000_000; out = pll.update(t)
+        self.assertLessEqual(out, t + 1_000_000)
+        self.assertLess(t - out, 0.06e9, "did not settle on real time")
+
 
 class H264Gap(unittest.TestCase):
     """frame_num continuity: a lost keyframe must be noticed, a clean stream
