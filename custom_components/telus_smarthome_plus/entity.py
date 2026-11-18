@@ -1,13 +1,7 @@
-"""Shared entity base + capability helpers for TELUS SmartHome+.
-
-The Platform device-list JSON shape is not 100% confirmed from the binary, so
-capability lookup is written defensively: it searches a few likely shapes
-(a ``capabilities`` list of objects, or a dict keyed by capability id). Once a
-real device-list response is captured, tighten `iter_capabilities()`.
-"""
+"""Shared entity base and device-JSON helpers for TELUS SmartHome+."""
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any
 
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -29,6 +23,13 @@ def device_type_of(dev: dict[str, Any]) -> str:
         or meta.get("type")
         or ""
     ).lower()
+
+
+def is_camera(dev: dict[str, Any]) -> bool:
+    """The one rule for "this device gets a camera entity, bridge sensors, clip
+    auto-save and a media-browser folder"."""
+    t = device_type_of(dev)
+    return "camera" in t or "doorbell" in t
 
 
 def metadata_of(dev: dict[str, Any]) -> dict[str, Any]:
@@ -61,38 +62,6 @@ def device_name_of(dev: dict[str, Any]) -> str:
         or dev.get("displayName")
         or f"TELUS device {device_id_of(dev)}"
     )
-
-
-def iter_capabilities(dev: dict[str, Any]) -> Iterable[dict[str, Any]]:
-    """Yield capability objects regardless of container shape."""
-    caps = dev.get("capabilities")
-    if isinstance(caps, list):
-        yield from (c for c in caps if isinstance(c, dict))
-    elif isinstance(caps, dict):
-        for key, val in caps.items():
-            if isinstance(val, dict):
-                yield {"identifier": key, **val}
-            else:
-                yield {"identifier": key, "value": val}
-
-
-def capability_ids(dev: dict[str, Any]) -> set[str]:
-    out: set[str] = set()
-    for cap in iter_capabilities(dev):
-        ident = cap.get("identifier") or cap.get("type") or cap.get("name")
-        if ident:
-            # normalize "BinarySwitchCapability" / "binarySwitch" -> "binaryswitch"
-            out.add(str(ident).replace("Capability", "").lower())
-    return out
-
-
-def get_capability(dev: dict[str, Any], *names: str) -> dict[str, Any] | None:
-    wanted = {n.replace("Capability", "").lower() for n in names}
-    for cap in iter_capabilities(dev):
-        ident = cap.get("identifier") or cap.get("type") or cap.get("name") or ""
-        if str(ident).replace("Capability", "").lower() in wanted:
-            return cap
-    return None
 
 
 class TelusEntity(CoordinatorEntity[TelusCoordinator]):

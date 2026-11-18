@@ -21,7 +21,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .bridge_health import BridgeHealthCoordinator
 from .const import DOMAIN, MOTION_AUTO_OFF_SECONDS
-from .entity import TelusEntity, device_type_of, get_resource, is_online, resources_of
+from .entity import TelusEntity, get_resource, is_camera, is_online, resources_of
 
 
 async def async_setup_entry(
@@ -37,9 +37,7 @@ async def async_setup_entry(
             entities.append(TelusMotion(coordinator, dev_id))
         # Every TELUS device reports connectivity.
         entities.append(TelusConnectivity(coordinator, dev_id))
-        if bridge_health and (
-            "camera" in device_type_of(dev) or "doorbell" in device_type_of(dev)
-        ):
+        if bridge_health and is_camera(dev):
             entities.append(TelusBridgeStream(bridge_health, dev_id))
     async_add_entities(entities)
 
@@ -54,6 +52,12 @@ class TelusBridgeStream(CoordinatorEntity[BridgeHealthCoordinator], BinarySensor
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_translation_key = "bridge_stream"
     _attr_has_entity_name = True
+    # 0.1 s-resolution ages: different on nearly every 30 s poll, which stored a
+    # new attribute set ~2,880 times a day per camera for an unchanged on/off.
+    # Still shown live; only kept out of the recorder.
+    _unrecorded_attributes = frozenset(
+        {"bridge_watchdog_age_s", "secs_since_frame", "last_au_age_s"}
+    )
 
     def __init__(self, coordinator: BridgeHealthCoordinator, device_id: str) -> None:
         super().__init__(coordinator)

@@ -1,6 +1,6 @@
 """Async client for the TELUS SmartHome+ Platform API.
 
-Auth model (HEADLESS username/password — see claude/telus-smarthome-api-map.md):
+Auth model (HEADLESS username/password, reverse-engineered from the app):
 
   1. GET  acr/idpurl                 -> loginUrl (server-driven; the hardcoded
                                         auth-gateway host is never hit directly)
@@ -18,12 +18,13 @@ Auth model (HEADLESS username/password — see claude/telus-smarthome-api-map.md
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import uuid
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 from .const import (
     DEFAULT_AUTH_DOMAIN,
@@ -32,13 +33,10 @@ from .const import (
     PATH_CLIP_STREAM,
     PATH_CLIPS,
     PATH_DISCOVERY,
-    PATH_DEVICE,
     PATH_DEVICES,
-    PATH_HOMESTATE,
     PATH_HOUSEHOLDS,
     PATH_IDP_URL,
     PATH_LIVE_CONFIG,
-    PATH_LIVE_SESSION_DELETE,
     PATH_MY_PROFILE,
     PATH_REFRESH_STATUS,
     PATH_SEND_COMMANDS,
@@ -58,6 +56,12 @@ class TelusAuthError(Exception):
 
 class TelusApiError(Exception):
     """Raised for non-auth API errors."""
+
+
+# username -> time.monotonic() before which no login is sent. Module level:
+# every setup retry (ConfigEntryNotReady) builds a new client, and a pause kept
+# on the client let each retry POST the password again.
+_LOGIN_RETRY_AT: dict[str, float] = {}
 
 
 class TelusSmartHomeApi:
@@ -83,6 +87,12 @@ class TelusSmartHomeApi:
         self._refresh_token = refresh_token
         self.profile_id = profile_id
         self.household_id = household_id
+        # Rejection latch. The coordinator stops polling on a rejection, but
+        # the clip auto-save timer and every stream open still reach
+        # async_login through the 401/403 refresh, and each would POST the
+        # rejected password again (288+/day per camera: an account-lockout
+        # risk). A reauth or reload builds a new client, which clears it.
+        self._rejected = False
 
     # ------------------------------------------------------------------ #
     # token accessors (persisted by __init__.py into the config entry)
@@ -101,10 +111,21 @@ class TelusSmartHomeApi:
         """Full username/password login. Sets access + refresh tokens."""
         if not self._username or not self._password:
             raise TelusAuthError("username/password required for login")
+        if self._rejected:
+            raise TelusAuthError("password was rejected; sign in again")
+        if time.monotonic() < _LOGIN_RETRY_AT.get(self._username, 0):
+            raise TelusApiError("login failed less than 5 min ago; not retried yet")
 
-        login_url = await self._get_login_url()
-        cookies = await self._post_credentials(login_url)
-        await self._token_from_cookies(cookies)
+        try:
+            login_url = await self._get_login_url()
+            cookies = await self._post_credentials(login_url)
+            await self._token_from_cookies(cookies)
+        except TelusApiError:
+            # An outage at any of the three steps (status, timeout, refused
+            # connection): no login on every 30 s poll, or a rate limit never
+            # clears and the password is POSTed 120 times an hour.
+            _LOGIN_RETRY_AT[self._username] = time.monotonic() + 300
+            raise
 
     async def _get_login_url(self) -> str:
         data = await self._request("GET", PATH_IDP_URL, _auth=False)
@@ -118,7 +139,10 @@ class TelusSmartHomeApi:
             body = disc.get("body") or disc
             login_url = body.get("idpUrl") or body.get("loginUrl")
         if not login_url:
-            raise TelusAuthError(f"no loginUrl from idp discovery: {data}")
+            raise TelusAuthError(
+                "no loginUrl from idp discovery "
+                f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
+            )
         return login_url
 
     async def _post_credentials(self, login_url: str) -> str:
@@ -135,27 +159,40 @@ class TelusSmartHomeApi:
             "Content-Type": "application/json",
             "User-Agent": USER_AGENT,
         }
-        async with async_timeout.timeout(REQUEST_TIMEOUT):
-            async with self._session.post(
-                login_url, json=body, headers=headers
-            ) as resp:
-                text = await resp.text()
-                if resp.status not in (200, 201, 204):
-                    raise TelusAuthError(
-                        f"login failed {resp.status}: {text[:300]}"
-                    )
-                # Cookies arrive as Set-Cookie headers.
-                cookies = resp.headers.getall("Set-Cookie", [])
-                cookie_header = "; ".join(c.split(";", 1)[0] for c in cookies)
-                if not cookie_header:
-                    # some gateways return cookies in the aiohttp jar instead
-                    jar = self._session.cookie_jar.filter_cookies(login_url)
-                    cookie_header = "; ".join(
-                        f"{k}={m.value}" for k, m in jar.items()
-                    )
-                if not cookie_header:
-                    raise TelusAuthError("login returned no cookies")
-                return cookie_header
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT):
+                async with self._session.post(
+                    login_url, json=body, headers=headers
+                ) as resp:
+                    text = await resp.text()
+                    # A 4xx on the credentials POST is a rejection (it stops
+                    # polling and asks the user to sign in again). Which 4xx
+                    # the gateway uses for a wrong password or a locked account
+                    # is not recorded, so all of them count, except 408/429.
+                    # Those and 5xx are an outage (async_login paces the retry).
+                    if 400 <= resp.status < 500 and resp.status not in (408, 429):
+                        self._rejected = True
+                        raise TelusAuthError(
+                            f"login failed {resp.status}: {text[:300]}"
+                        )
+                    if resp.status not in (200, 201, 204):
+                        raise TelusApiError(
+                            f"login gateway {resp.status}: {text[:300]}"
+                        )
+                    # Cookies arrive as Set-Cookie headers.
+                    cookies = resp.headers.getall("Set-Cookie", [])
+                    cookie_header = "; ".join(c.split(";", 1)[0] for c in cookies)
+                    if not cookie_header:
+                        # some gateways return cookies in the aiohttp jar instead
+                        jar = self._session.cookie_jar.filter_cookies(login_url)
+                        cookie_header = "; ".join(
+                            f"{k}={m.value}" for k, m in jar.items()
+                        )
+                    if not cookie_header:
+                        raise TelusAuthError("login returned no cookies")
+                    return cookie_header
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TelusApiError(f"network error on login: {err}") from err
 
     async def _token_from_cookies(self, cookie_header: str) -> None:
         headers = self._base_headers(auth=False)
@@ -188,25 +225,30 @@ class TelusSmartHomeApi:
             _LOGGER.info("Refresh failed (%s); re-logging in", err)
             await self.async_login()
 
-    def _store_token(self, data: dict) -> None:
+    def _store_token(self, data: Any) -> None:
         # GetTokenDto { returnCode, data: TokenDto{accessToken, refreshToken,
         # idToken, tokenType, expiresIn}, errorMessage }
-        token = data.get("data") or data.get("body") or data
-        if isinstance(token, dict) and "accessToken" in token:
-            token = token
-        self._access_token = (
-            token.get("accessToken") or token.get("access_token")
+        # Validate before assigning: a 200 without a token must not wipe the
+        # token we hold, or no later request ever reaches the 401/403 refresh.
+        token = (
+            (data.get("data") or data.get("body") or data)
+            if isinstance(data, dict)
+            else None
         )
+        if not isinstance(token, dict):
+            token = {}
+        access = token.get("accessToken") or token.get("access_token")
+        if not access:
+            raise TelusAuthError(
+                "no access token in response "
+                f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
+            )
+        self._access_token = access
         self._refresh_token = (
             token.get("refreshToken")
             or token.get("refresh_token")
             or self._refresh_token
         )
-        if not self._access_token:
-            raise TelusAuthError(
-                "no access token in response "
-                f"(keys: {sorted(data) if isinstance(data, dict) else type(data).__name__})"
-            )
 
     # ------------------------------------------------------------------ #
     # Bootstrap
@@ -258,14 +300,7 @@ class TelusSmartHomeApi:
         data = await self._request(
             "GET", PATH_DEVICES.format(household_id=self.household_id)
         )
-        self.last_devices_raw = data  # kept for the one-time diagnostic dump
         return _as_list(data)
-
-    async def async_get_device(self, device_id: str) -> dict[str, Any]:
-        return await self._request(
-            "GET",
-            PATH_DEVICE.format(household_id=self.household_id, device_id=device_id),
-        )
 
     async def async_refresh_status(self, asset_id: str) -> None:
         """Ask the backend to refresh a device's telemetry.
@@ -282,14 +317,11 @@ class TelusSmartHomeApi:
         wifi/temperature on its next wake, so those values can still lag the
         call. The event resources (/aiSensor, /pirSensor) stay fresh regardless.
         """
-        headers = self._base_headers(with_household=True)
-        if self.profile_id:
-            headers["x-unified-profile-id"] = self.profile_id
         await self._request(
             "POST",
             PATH_REFRESH_STATUS,
             params={"assetId": asset_id, "householdId": self.household_id or ""},
-            headers=headers,
+            headers=self._profile_scoped_headers(),
         )
 
     def _profile_scoped_headers(self) -> dict[str, str]:
@@ -345,8 +377,6 @@ class TelusSmartHomeApi:
         provider: str | None = None,
     ) -> dict[str, Any]:
         """POST send-commands. One command targets a capability + operation."""
-        import time
-
         command = {
             "traceId": str(uuid.uuid4()),
             "source": "mobile",
@@ -372,38 +402,16 @@ class TelusSmartHomeApi:
             "POST", PATH_SEND_COMMANDS, json=body, headers=headers
         )
 
-    async def async_set_homestate(self, mode: str) -> dict[str, Any]:
-        return await self._request(
-            "PUT",
-            PATH_HOMESTATE.format(household_id=self.household_id),
-            json={"state": mode},
-        )
-
     # ------------------------------------------------------------------ #
     # Camera live config (temp AWS/KVS creds). Consumed by the KVS bridge.
     # ------------------------------------------------------------------ #
     async def async_get_live_config(self, device_id: str) -> dict[str, Any]:
-        headers = self._base_headers(with_household=True)
-        headers["x-unified-household-id"] = self.household_id or ""
         return await self._request(
             "GET",
             PATH_LIVE_CONFIG.format(
                 household_id=self.household_id, device_id=device_id
             ),
-            headers=headers,
-        )
-
-    async def async_delete_live_session(self, device_id: str, session_id: str) -> None:
-        headers = self._base_headers(with_household=True)
-        headers["x-unified-household-id"] = self.household_id or ""
-        await self._request(
-            "DELETE",
-            PATH_LIVE_SESSION_DELETE.format(
-                household_id=self.household_id,
-                device_id=device_id,
-                session_id=session_id,
-            ),
-            headers=headers,
+            headers=self._base_headers(with_household=True),
         )
 
     # ------------------------------------------------------------------ #
@@ -461,6 +469,10 @@ class TelusSmartHomeApi:
         _auth: bool = True,
         _retry: bool = True,
     ) -> Any:
+        if _auth and self._rejected:
+            # The token is dead and no login will be sent: without this every
+            # camera re-kick and clip pass still cost a 401 and a refresh POST.
+            raise TelusAuthError("password was rejected; sign in again")
         url = path if path.startswith("http") else f"{PLATFORM_HOST}{path}"
         hdrs = headers or self._base_headers(auth=_auth)
         if _auth and "Authorization" not in hdrs:
@@ -468,7 +480,7 @@ class TelusSmartHomeApi:
                 raise TelusAuthError("no access token")
             hdrs["Authorization"] = f"Bearer {self._access_token}"
         try:
-            async with async_timeout.timeout(REQUEST_TIMEOUT):
+            async with asyncio.timeout(REQUEST_TIMEOUT):
                 async with self._session.request(
                     method, url, json=json, params=params, headers=hdrs
                 ) as resp:
@@ -503,7 +515,7 @@ class TelusSmartHomeApi:
                         )
                     if resp.status >= 400:
                         raise TelusApiError(f"{method} {path} -> {resp.status}: {text[:200]}")
-                    data = await _json(resp, text)
+                    data = _json(text)
                     # Several endpoints (refreshDeviceStatus, send-commands, ...)
                     # return HTTP 200 with a status envelope; a non-zero
                     # returnCode means the call FAILED despite the 200 -- e.g.
@@ -515,17 +527,17 @@ class TelusSmartHomeApi:
                         if rc not in (None, 0, "0"):
                             raise TelusApiError(
                                 f"{method} {path} -> returnCode {rc}: "
-                                f"{data.get('errorMessage') or data.get('message') or text}"
+                                f"{data.get('errorMessage') or data.get('message') or text[:200]}"
                             )
                     return data
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, TimeoutError) as err:
             raise TelusApiError(f"network error on {method} {path}: {err}") from err
 
 
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-async def _json(resp: aiohttp.ClientResponse, text: str) -> Any:
+def _json(text: str) -> Any:
     if not text:
         return {}
     try:
@@ -551,11 +563,6 @@ def _as_list(data: Any) -> list[dict]:
                 if nested:
                     return nested
     return []
-
-
-def _first_list(data: Any) -> dict | None:
-    items = _as_list(data)
-    return items[0] if items else None
 
 
 def _first_household_id(data: Any) -> str | None:

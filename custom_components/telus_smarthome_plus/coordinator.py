@@ -82,7 +82,14 @@ class TelusCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                         dev_id
                     )
                 except (TelusApiError, TelusAuthError) as err:
-                    _LOGGER.debug("video-event-settings(%s) failed: %s", dev_id, err)
+                    # No cached value = the Detect/Notify switches have
+                    # nothing to show yet, so say why above DEBUG (once: the
+                    # empty fallback below is the cached value from then on).
+                    _LOGGER.log(
+                        logging.DEBUG if dev_id in self.video_settings
+                        else logging.WARNING,
+                        "video-event-settings(%s) failed: %s", dev_id, err,
+                    )
                     video_settings[dev_id] = self.video_settings.get(dev_id, [])
         self.video_settings = video_settings
 

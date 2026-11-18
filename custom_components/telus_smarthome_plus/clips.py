@@ -13,7 +13,6 @@ import re
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
 
 from aiohttp import web
 
@@ -27,7 +26,16 @@ _LOGGER = logging.getLogger(__name__)
 SAVE_SUBDIR = "telus_clips"
 SYNC_INTERVAL = timedelta(minutes=5)
 MAX_NEW_PER_SYNC = 5          # don't hammer the camera/cloud in one pass
+MAX_AUTO_TRIES = 3            # per clip, then a RETRY_AFTER pause (or on request)
+# Not "never again": a shared fault (save folder on a NAS mount that is down,
+# disk full, the clip-stream endpoint answering 5xx) fails every listed clip
+# on each pass, and they must be saved once it clears, before they age out of
+# the TELUS cloud.
+RETRY_AFTER = 6 * 3600
 FFMPEG_TIMEOUT = 600
+# One download at a time across ALL ClipSaver instances: a reload builds a new
+# saver while the old one's pass may still be writing the same "<path>.part".
+_SAVE_LOCK = asyncio.Lock()
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -83,6 +91,12 @@ def clip_path(
     return os.path.join(save_base(hass, folder), dev_dir, name)
 
 
+def _captured(clip: dict) -> bool:
+    """False while TELUS is still recording the clip: saving it then leaves a
+    short file under the final name, which is never fetched again."""
+    return str(clip.get("status", "CAPTURED")).upper() == "CAPTURED"
+
+
 def _ffmpeg_bin(hass: HomeAssistant) -> str | None:
     mgr = hass.data.get("ffmpeg")
     binary = getattr(mgr, "binary", None)
@@ -97,20 +111,23 @@ class ClipSaver:
         self.hass = hass
         self.api = api
         self.coordinator = coordinator
-        self._lock = asyncio.Lock()
+        # clip id -> (failed auto-save tries, time.monotonic() of the last)
+        self._failed: dict[str | None, tuple[int, float]] = {}
 
     def cameras(self) -> dict[str, str]:
-        from .entity import device_name_of, device_type_of
+        from .entity import device_name_of, is_camera
 
         return {
             dev_id: device_name_of(dev)
             for dev_id, dev in self.coordinator.data.items()
-            if "camera" in device_type_of(dev) or "doorbell" in device_type_of(dev)
+            if is_camera(dev)
         }
 
     async def async_list(self, device_id: str, max_results: int = 50) -> list[dict]:
-        clips, raw = await self.api.async_get_clips(device_id, max_results)
-        return [c for c in clips if (c.get("deviceId") in (None, device_id))]
+        from .media_source import _clip_device
+
+        clips, _ = await self.api.async_get_clips(device_id, max_results)
+        return [c for c in clips if _clip_device(c) in (None, device_id)]
 
     async def async_save(
         self, device_id: str, clip: dict, folder: str | None = None
@@ -124,7 +141,7 @@ class ClipSaver:
         path = clip_path(self.hass, device_id, clip, folder or self.folder)
         if await self.hass.async_add_executor_job(_nonempty, path):
             return path
-        async with self._lock:
+        async with _SAVE_LOCK:
             # re-check: another task may have saved it while we waited
             if await self.hass.async_add_executor_job(_nonempty, path):
                 return path
@@ -151,9 +168,16 @@ class ClipSaver:
             try:
                 _, err = await asyncio.wait_for(proc.communicate(), FFMPEG_TIMEOUT)
             except asyncio.TimeoutError:
-                proc.kill()
-                await self.hass.async_add_executor_job(_rm, tmp)
                 raise RuntimeError("ffmpeg timed out saving clip") from None
+            finally:
+                # Also on cancellation (entry unload): an orphaned ffmpeg kept
+                # writing the .part the next saver was about to reuse. Its
+                # .part goes too: _prune only knows "*.mp4", and a clip that
+                # is not tried again would leave it forever. Not awaited: an
+                # await here would not run under cancellation.
+                if proc.returncode is None:
+                    proc.kill()
+                    self.hass.async_add_executor_job(_rm, tmp)
             if proc.returncode != 0:
                 await self.hass.async_add_executor_job(_rm, tmp)
                 msg = (err or b"").decode(errors="replace")[:300]
@@ -173,7 +197,10 @@ class ClipSaver:
             match = next((c for c in clips if _clip_id(c) == clip_id), None)
             if match is None:
                 raise ValueError(f"clip {clip_id} not found for {device_id}")
+            if not _captured(match):
+                raise ValueError("clip is still recording")
         else:
+            clips = [c for c in clips if _captured(c)]
             if not clips:
                 raise ValueError("no clips available")
             floor = datetime.min.replace(tzinfo=timezone.utc)
@@ -182,15 +209,25 @@ class ClipSaver:
 
     async def async_sync(self, keep_days: int) -> None:
         """Auto-save recent new clips, then prune old files."""
+        from .media_source import _clip_id
+
         saved = 0
         for dev_id in self.cameras():
+            if saved >= MAX_NEW_PER_SYNC:
+                break
             try:
                 clips = await self.async_list(dev_id)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("Auto-save: could not list clips: %s", err)
                 continue
             for c in clips:
-                if str(c.get("status", "CAPTURED")).upper() != "CAPTURED":
+                if not _captured(c):
+                    continue
+                # A clip TELUS lists but can no longer serve would otherwise
+                # be retried (cloud call + warning) every pass, forever.
+                cid = _clip_id(c)
+                tries, last = self._failed.get(cid, (0, 0.0))
+                if tries >= MAX_AUTO_TRIES and time.monotonic() - last < RETRY_AFTER:
                     continue
                 path = clip_path(self.hass, dev_id, c, self.folder)
                 if await self.hass.async_add_executor_job(_nonempty, path):
@@ -198,11 +235,13 @@ class ClipSaver:
                 if keep_days and _too_old(c, keep_days):
                     continue
                 if saved >= MAX_NEW_PER_SYNC:
-                    return
+                    break  # not return: the prune below still runs
                 try:
                     await self.async_save(dev_id, c)
                     saved += 1
                 except Exception as err:  # noqa: BLE001
+                    # % : the try after a pause starts a new count of three
+                    self._failed[cid] = (tries % MAX_AUTO_TRIES + 1, time.monotonic())
                     _LOGGER.warning("Auto-save failed: %s", err)
         if keep_days:
             await self.hass.async_add_executor_job(self._prune, keep_days)

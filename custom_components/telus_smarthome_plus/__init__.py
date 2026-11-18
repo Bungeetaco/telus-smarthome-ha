@@ -36,8 +36,6 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [
     Platform.CAMERA,
     Platform.SWITCH,
-    Platform.LIGHT,
-    Platform.LOCK,
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
     Platform.EVENT,
@@ -119,7 +117,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info(
             "TELUS clip auto-save is ON (keep %s days)", keep_days or "forever"
         )
-    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
 
@@ -214,10 +211,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unloaded:
         hass.data[DOMAIN].pop(entry.entry_id, None)
     return unloaded
-
-
-async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 def _persist_tokens(

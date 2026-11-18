@@ -27,7 +27,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .bridge_health import BridgeHealthCoordinator
 from .const import DOMAIN
-from .entity import TelusEntity, device_type_of, get_resource
+from .entity import TelusEntity, get_resource, is_camera
 
 # The camera labels detections with these classes. "Body" is a person; the rest
 # pass through title-cased. Anything unseen is shown raw.
@@ -55,9 +55,7 @@ async def async_setup_entry(
             entities.append(TelusTemperature(coordinator, dev_id))
         if get_resource(dev, "/aiSensor"):
             entities.append(TelusAiSensor(coordinator, dev_id))
-        if bridge_health and (
-            "camera" in device_type_of(dev) or "doorbell" in device_type_of(dev)
-        ):
+        if bridge_health and is_camera(dev):
             entities.append(TelusBridgeReconnects(bridge_health, dev_id))
     async_add_entities(entities)
 

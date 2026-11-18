@@ -30,8 +30,8 @@ send_command:
   name: Send device command
   description: >-
     Low-level: POST a single send-commands operation to a TELUS device
-    (capabilityIdentifier + operation). For actuators like the doorbell siren,
-    spotlight and HDR whose entities are not built yet, and for debugging.
+    (capabilityIdentifier + operation). For debugging and for resources that
+    have no entity; the siren, HDR and auto-light entities send the same thing.
   fields:
     device_id:
       name: Device ID
@@ -41,13 +41,20 @@ send_command:
         text:
     capability_identifier:
       name: Capability identifier
-      description: The capabilityIdentifier string (e.g. binarySwitch, hdr, siren, spotlight).
+      description: >-
+        A camera resource href (e.g. /siren, /hdr, /spotlight). The value is
+        sent as it is.
+      example: /siren
       required: true
       selector:
         text:
     operation:
       name: Operation
-      description: The operation string (e.g. on, off, true, false, setMode:on).
+      description: >-
+        The write as a JSON string: {"op":"w","cn":{"value":true}} for the
+        siren and HDR, {"op":"w","cn":{"modes":"auto"}} for the auto-light
+        resources.
+      example: '{"op":"w","cn":{"value":true}}'
       required: true
       selector:
         text:

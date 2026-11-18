@@ -5,27 +5,49 @@ entity asks the bridge to start a viewer session for this device and hands HA
 the returned RTSP URL; HA's `stream` component takes it from there (and the
 HomeKit Bridge can then expose it to Apple Home).
 
-If no bridge is configured, the entity still appears and serves the latest clip
-thumbnail as a still image, but live streaming is disabled.
+If no bridge is configured, the entity still appears but live streaming is
+disabled; a still is served only when the API gives the device a thumbnail URL.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Any
+import time
 
 import aiohttp
-import async_timeout
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .entity import TelusEntity, device_type_of, is_online
+from .entity import TelusEntity, is_camera, is_online
 
 _LOGGER = logging.getLogger(__name__)
+
+# Seconds between two /start posts the integration makes on its own. Longer than
+# the bridge's RESTART_BACKOFF_SEC (120): the bridge measures its backoff from
+# the session it last spawned, so a re-post at exactly 120 s can still land
+# inside it and be answered backoff:true.
+REKICK_INTERVAL = 300
+# Once the bridge reports gave_up its watchdog has stopped dialling, so waiting
+# the full interval only keeps the stream dark after the fault has cleared (a
+# MediaMTX outage of a minute cost ~5 min). The bridge takes one /start per
+# RESTART_BACKOFF_SEC then; one health poll (30 s) on top, for the reason above.
+GAVE_UP_REKICK_INTERVAL = 150
+
+
+def _should_rekick(reachable, online: bool, sess: dict | None, since_start: float) -> bool:
+    """The whole keep-open decision (see TelusCamera._keep_session_open);
+    since_start = seconds since the last /start from any caller."""
+    gave_up = bool(sess and sess.get("gave_up"))
+    return bool(
+        reachable and online
+        and not (sess and sess.get("healthy"))
+        and since_start >= (GAVE_UP_REKICK_INTERVAL if gave_up else REKICK_INTERVAL)
+    )
 
 
 async def async_setup_entry(
@@ -38,8 +60,10 @@ async def async_setup_entry(
 
     entities = []
     for dev_id, dev in coordinator.data.items():
-        if "camera" in device_type_of(dev) or "doorbell" in device_type_of(dev):
-            entities.append(TelusCamera(coordinator, dev_id, bridge_url, bridge_token))
+        if is_camera(dev):
+            entities.append(TelusCamera(
+                coordinator, dev_id, bridge_url, bridge_token, store.get("bridge_health")
+            ))
     _LOGGER.debug("Set up %d TELUS camera(s)", len(entities))
     async_add_entities(entities)
 
@@ -50,13 +74,61 @@ class TelusCamera(TelusEntity, Camera):
     _attr_supported_features = CameraEntityFeature.STREAM
 
     def __init__(self, coordinator, device_id: str, bridge_url: str | None,
-                 bridge_token: str = "") -> None:
+                 bridge_token: str = "", bridge_health=None) -> None:
         TelusEntity.__init__(self, coordinator, device_id)
         Camera.__init__(self)
         self._bridge_url = bridge_url
         self._bridge_token = bridge_token
+        self._bridge_health = bridge_health
         self._attr_unique_id = f"{device_id}_camera"
         self._rtsp_url: str | None = None
+        self._last_start = float("-inf")  # time.monotonic() of the last /start
+        if not bridge_url:
+            # Without a bridge stream_source() is always None; do not offer a
+            # live view that can only fail.
+            self._attr_supported_features = CameraEntityFeature(0)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._bridge_health:
+            self.async_on_remove(
+                self._bridge_health.async_add_listener(self._keep_session_open)
+            )
+
+    @callback
+    def _keep_session_open(self) -> None:
+        """Re-post /start when the bridge has no healthy session for this camera.
+
+        Why: stream_source() was the only caller of /start and Home Assistant
+        calls it only when someone opens the camera. Frigate, the 24/7 consumer,
+        reads MediaMTX directly and never does, so after the bridge gave up
+        (its stored AWS credentials expire in minutes) or was restarted the
+        feed stayed dark until a person opened the camera. This runs on every
+        bridge-health poll (30 s).
+
+        Every enabled camera entity counts as wanted, opened before or not: a
+        host reboot or power cut brings Home Assistant and the bridge up
+        together with no session and no memory of one, and requiring either
+        left the doorbell dark until someone opened it. Disabling the entity
+        opts out (no listener is registered for it).
+        Only while TELUS reports the camera online (a powered-off doorbell
+        would otherwise cost a cloud call per interval, forever). At most one
+        /start per REKICK_INTERVAL (GAVE_UP_REKICK_INTERVAL once the bridge
+        has given up), counted from ANY start including a person opening the
+        camera; within that the bridge's own watchdog retries with the
+        credentials the last /start delivered.
+        """
+        if not _should_rekick(
+            (self._bridge_health.data or {}).get("_reachable"),
+            is_online(self.device),
+            self._bridge_health.session(self._device_id),
+            time.monotonic() - self._last_start,
+        ):
+            return
+        _LOGGER.info("%s: bridge has no healthy session; re-opening it", self._device_id)
+        self.hass.async_create_background_task(
+            self.stream_source(), f"telus_smarthome_plus_rekick_{self._device_id}"
+        )
 
     @property
     def name(self) -> str | None:
@@ -74,20 +146,26 @@ class TelusCamera(TelusEntity, Camera):
             _LOGGER.debug("No bridge configured; live stream unavailable")
             return None
 
+        # Stamped before the first await: the call can take 45 s and the
+        # health listener fires every 30 s.
+        self._last_start = time.monotonic()
         api = self.coordinator.api
         try:
             live_config = await api.async_get_live_config(self._device_id)
         except Exception as err:  # noqa: BLE001
             _LOGGER.error("%s: could not get live config from TELUS: %s",
                           self._device_id, err)
-            return None
+            # The bridge may still be publishing: its read URL is a fixed
+            # per-device path, so the last one stays valid (None before the
+            # first successful start, as before).
+            return self._rtsp_url
 
         session = async_get_clientsession(self.hass)
         url = f"{self._bridge_url.rstrip('/')}/session/{self._device_id}/start"
         try:
             # The bridge itself waits up to 12 s for the video pad; 45 s covers a
             # slow KVS handshake plus the request round trip.
-            async with async_timeout.timeout(45):
+            async with asyncio.timeout(45):
                 async with session.post(
                     url,
                     json={"deviceId": self._device_id, "liveConfig": live_config},
@@ -121,6 +199,13 @@ class TelusCamera(TelusEntity, Camera):
                     self._rtsp_url = data.get("rtsp_url")
                     return self._rtsp_url
         except (aiohttp.ClientError, TimeoutError) as err:
+            if isinstance(err, aiohttp.ClientConnectorError):
+                # Nothing was listening yet (host reboot, bridge recreate):
+                # try again on the next health poll that reaches the bridge,
+                # not REKICK_INTERVAL later. Not for a timeout: a bridge that
+                # answers /health but hangs /start would cost a cloud call
+                # per poll.
+                self._last_start = float("-inf")
             _LOGGER.error("%s: bridge %s unreachable: %s",
                           self._device_id, self._bridge_url, err)
             return None
@@ -129,8 +214,8 @@ class TelusCamera(TelusEntity, Camera):
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Still image: the device's thumbnail URL when the API offers one, else a
-        frame from Home Assistant's bundled go2rtc, which already relays this
-        camera's stream. Returning None here made camera_proxy answer 500 on every
+        frame from the go2rtc on this host, which already relays this camera's
+        stream. Returning None here made camera_proxy answer 500 on every
         dashboard load (card poster, more-info preview, notification images)."""
         dev = self.device
         thumb = (
@@ -141,7 +226,7 @@ class TelusCamera(TelusEntity, Camera):
         session = async_get_clientsession(self.hass)
         if thumb:
             try:
-                async with async_timeout.timeout(15):
+                async with asyncio.timeout(15):
                     async with session.get(thumb) as resp:
                         if resp.status == 200:
                             return await resp.read()
@@ -150,13 +235,16 @@ class TelusCamera(TelusEntity, Camera):
         return await self._go2rtc_frame(session)
 
     async def _go2rtc_frame(self, session: aiohttp.ClientSession) -> bytes | None:
-        """One JPEG frame of this entity's stream from HA's go2rtc (loopback, the
-        default bind of the core go2rtc integration), or None if it cannot."""
+        """One JPEG frame from the go2rtc listening on loopback 1984, or None if
+        it cannot. This needs a go2rtc stream NAMED AFTER THIS ENTITY ID (in
+        this deployment go2rtc.yaml defines it, and 1984 belongs to the WebRTC
+        custom integration's go2rtc, not HA core's: see docs/BACKLOG.md,
+        "Operational notes"). Without one there is no still."""
         if not self.entity_id:
             return None
         url = f"http://127.0.0.1:1984/api/frame.jpeg?src={self.entity_id}"
         try:
-            async with async_timeout.timeout(8):
+            async with asyncio.timeout(8):
                 async with session.get(url) as resp:
                     if resp.status == 200:
                         return await resp.read()

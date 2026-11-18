@@ -1,23 +1,23 @@
-"""Switch platform (binary switch / smart plug)."""
+"""Switch platform: camera siren / HDR resources and the AI Detect/Notify toggles."""
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CAP_BINARY_SWITCH, DOMAIN
-from .entity import (
-    TelusEntity,
-    capability_ids,
-    get_capability,
-    get_resource,
-    resources_of,
-)
+from .const import DOMAIN
+from .entity import TelusEntity, get_resource, resources_of
+
+# One command at a time: TelusVideoEventToggle does a read-modify-write of a
+# whole array, so two toggles in one service call would each write the other's
+# old value back.
+PARALLEL_UPDATES = 1
 
 # Controllable binary-switch RESOURCES on cameras (href -> name, icon).
 BINARY_ACTUATORS: dict[str, tuple[str, str]] = {
@@ -32,10 +32,6 @@ async def async_setup_entry(
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     entities = []
     for dev_id, dev in coordinator.data.items():
-        caps = capability_ids(dev)
-        # A device with brightness/color is a light, not a plain switch.
-        if "binaryswitch" in caps and not (caps & {"brightness", "dimming"}):
-            entities.append(TelusSwitch(coordinator, dev_id))
         # Controllable binary-switch resources (camera siren / HDR).
         hrefs = {r.get("href") for r in resources_of(dev)}
         for href, (name, icon) in BINARY_ACTUATORS.items():
@@ -44,43 +40,32 @@ async def async_setup_entry(
                     TelusResourceSwitch(coordinator, dev_id, href, name, icon)
                 )
 
-    # AI recording/notification toggles (video-event-settings): one group per
-    # detection type, each with a Detect and a Notify setting.
-    for dev_id, groups in (coordinator.video_settings or {}).items():
-        for group in groups:
-            gtype = group.get("type")
-            for setting in group.get("settings", []):
-                stype = setting.get("type")
-                if gtype and stype:
-                    entities.append(
-                        TelusVideoEventToggle(coordinator, dev_id, gtype, stype)
-                    )
-
     async_add_entities(entities)
 
+    # AI recording/notification toggles (video-event-settings): one group per
+    # detection type, each with a Detect and a Notify setting. Added on every
+    # poll that brings unseen ones: when the settings GET failed during the
+    # first refresh the list was empty and the toggles never appeared.
+    known: set[tuple[str, str, str]] = set()
 
-class TelusSwitch(TelusEntity, SwitchEntity):
-    def __init__(self, coordinator, device_id: str) -> None:
-        super().__init__(coordinator, device_id)
-        self._attr_unique_id = f"{device_id}_switch"
+    @callback
+    def _add_toggles() -> None:
+        new = []
+        for dev_id, groups in (coordinator.video_settings or {}).items():
+            for group in groups:
+                gtype = group.get("type")
+                for setting in group.get("settings", []):
+                    stype = setting.get("type")
+                    if gtype and stype and (dev_id, gtype, stype) not in known:
+                        known.add((dev_id, gtype, stype))
+                        new.append(
+                            TelusVideoEventToggle(coordinator, dev_id, gtype, stype)
+                        )
+        if new:
+            async_add_entities(new)
 
-    @property
-    def name(self) -> None:
-        return None
-
-    @property
-    def is_on(self) -> bool | None:
-        cap = get_capability(self.device, "binarySwitch")
-        if not cap:
-            return None
-        val = cap.get("value") or cap.get("state") or cap.get("status")
-        return str(val).lower() in ("on", "true", "1", "active")
-
-    async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._send(CAP_BINARY_SWITCH, "on")
-
-    async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._send(CAP_BINARY_SWITCH, "off")
+    _add_toggles()
+    entry.async_on_unload(coordinator.async_add_listener(_add_toggles))
 
 
 class TelusVideoEventToggle(TelusEntity, SwitchEntity):
@@ -123,8 +108,6 @@ class TelusVideoEventToggle(TelusEntity, SwitchEntity):
         return bool(s.get("value")) if s is not None else None
 
     async def _set(self, value: bool) -> None:
-        import copy
-
         groups = copy.deepcopy(self._groups())
         for g in groups:
             if g.get("type") == self._group_type:
@@ -134,6 +117,9 @@ class TelusVideoEventToggle(TelusEntity, SwitchEntity):
         await self.coordinator.api.async_set_video_event_settings(
             self._device_id, groups
         )
+        # The refresh below is debounced (10 s), so the next toggle must build
+        # on this write, not on the last poll.
+        self.coordinator.video_settings[self._device_id] = groups
         await self.coordinator.async_request_refresh()
 
     async def async_turn_on(self, **kwargs: Any) -> None:

@@ -11,12 +11,12 @@ update failure: entities stay available so automations can trigger on it.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from typing import Any
 
 import aiohttp
-import async_timeout
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -58,7 +58,7 @@ class BridgeHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         session = async_get_clientsession(self.hass)
         try:
-            async with async_timeout.timeout(BRIDGE_HEALTH_TIMEOUT):
+            async with asyncio.timeout(BRIDGE_HEALTH_TIMEOUT):
                 async with session.get(f"{self.bridge_url}/health", headers=self._headers) as resp:
                     # 503 = the bridge says it is sick; the body is still JSON.
                     body = await resp.json(content_type=None)
@@ -90,7 +90,7 @@ class BridgeHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             attrs["reason"] = "; ".join(data["reasons"])
         sess = self.session(device_id)
         if sess is None:
-            attrs["reason"] = attrs.get("reason") or "no session (camera not opened yet)"
+            attrs["reason"] = attrs.get("reason") or "no session on the bridge"
         else:
             for k in SESSION_ATTRS:
                 if k in sess:

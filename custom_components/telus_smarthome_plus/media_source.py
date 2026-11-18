@@ -6,7 +6,6 @@ bridge and no extra camera slot is needed.
 """
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -20,9 +19,10 @@ from homeassistant.components.media_source import (
     Unresolvable,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .entity import device_name_of, device_type_of
+from .entity import device_name_of, is_camera
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -51,7 +51,10 @@ def _clip_time(c: dict) -> datetime | None:
         if isinstance(v, (int, float)):
             return datetime.fromtimestamp(v / 1000 if v > 1e12 else v, tz=timezone.utc)
         try:
-            return datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            t = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            # No offset = UTC: a naive value raises on every comparison with
+            # the aware datetimes used by the sort, newest-pick and keep_days.
+            return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
         except ValueError:
             return None
     return None
@@ -111,8 +114,7 @@ class TelusMediaSource(MediaSource):
     def _cameras(self, store: dict) -> dict[str, str]:
         out = {}
         for dev_id, dev in store["coordinator"].data.items():
-            t = device_type_of(dev)
-            if "camera" in t or "doorbell" in t:
+            if is_camera(dev):
                 out[dev_id] = device_name_of(dev)
         return out
 
@@ -144,6 +146,11 @@ class TelusMediaSource(MediaSource):
         if "/" not in ident:
             raise Unresolvable("Select a specific clip")
         clip_id = ident.split("/", 1)[1]
+        # Free text from any logged-in user, formatted into the TELUS API path
+        # with the owner's token: "../" would reach other GET paths, "?"/"#"
+        # would cut off the query.
+        if not clip_id or any(ch in clip_id for ch in "/?#\\"):
+            raise Unresolvable("Bad clip id")
         try:
             url = await store["api"].async_get_clip_stream_url(clip_id)
         except Exception as err:  # noqa: BLE001
@@ -196,7 +203,7 @@ class TelusMediaSource(MediaSource):
             )
 
         try:
-            clips, raw = await store["api"].async_get_clips(dev_id, MAX_CLIPS)
+            clips, _ = await store["api"].async_get_clips(dev_id, MAX_CLIPS)
         except Exception as err:  # noqa: BLE001
             raise BrowseError(f"Could not list clips: {err}") from err
 
@@ -217,7 +224,7 @@ class TelusMediaSource(MediaSource):
         children = []
         for t, c, cid in rows:
             when = (
-                t.astimezone().strftime("%b %d, %I:%M:%S %p")
+                dt_util.as_local(t).strftime("%b %d, %I:%M:%S %p")
                 if t else "Unknown time"
             )
             children.append(

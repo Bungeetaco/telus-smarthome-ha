@@ -56,8 +56,14 @@ class TelusAutoLightSelect(TelusEntity, SelectEntity):
     @property
     def current_option(self) -> str | None:
         res = get_resource(self.device, self._href)
-        mode = res.get("mode") if res else None
-        return mode if mode in self._attr_options else None
+        # The write below uses "modes"; which key the camera REPORTS was never
+        # captured, so take whichever holds an option ("modes" may also turn
+        # out to be the list of supported values).
+        res = res or {}
+        return next(
+            (m for m in (res.get("modes"), res.get("mode")) if m in self._attr_options),
+            None,
+        )
 
     async def async_select_option(self, option: str) -> None:
         await self._send(self._href, json.dumps({"op": "w", "cn": {"modes": option}}))

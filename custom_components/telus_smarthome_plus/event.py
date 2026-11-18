@@ -13,6 +13,9 @@ not the fastest one (local Frigate motion is sub-second).
 """
 from __future__ import annotations
 
+import logging
+import time
+
 from homeassistant.components.event import EventDeviceClass, EventEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
@@ -20,6 +23,14 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
 from .entity import TelusEntity, get_resource, resources_of
+
+_LOGGER = logging.getLogger(__name__)
+
+# A press older than this is not fired as a ring. Six poll intervals (30 s),
+# not the 60 s motion window: at two intervals one failed poll, or the clock
+# offset between this host and the cloud timestamp, silently dropped a real
+# ring. Still far short of the outage this exists for.
+RING_MAX_AGE_SECONDS = 180
 
 
 async def async_setup_entry(
@@ -61,7 +72,22 @@ class TelusDoorbellPress(TelusEntity, EventEntity):
         vei = (res.get("ve") or {}).get("vei")
         if vei and vei != self._last_vei:
             # A new ve.vei is a fresh chime event; value:true is the active press.
-            if res.get("value") is True:
+            # The backend cache keeps value:true after the event, so the first
+            # poll after a cloud/WAN outage would ring for a visitor who left.
+            # A resource without a timestamp rings as before, and so does one
+            # whose timestamp is not epoch milliseconds (the unit was never
+            # captured; epoch seconds would read as 50 years old).
+            ts = res.get("timestamp")
+            stale = (
+                isinstance(ts, (int, float)) and ts > 1e12
+                and time.time() * 1000 - ts > RING_MAX_AGE_SECONDS * 1000
+            )
+            if stale:
+                _LOGGER.warning(
+                    "%s: doorbell press %s is %.0f s old; not fired as a ring",
+                    self._device_id, vei, time.time() - ts / 1000,
+                )
+            elif res.get("value") is True:
                 self._trigger_event(
                     "ring",
                     {
