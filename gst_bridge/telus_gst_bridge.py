@@ -7,12 +7,13 @@ integration POSTs the per-view live config (channel ARN + region + temp AWS
 creds + signaling endpoints); this service does the KVS viewer handshake with
 webrtcbin and republishes the received H.264 unchanged (plus the camera's Opus
 audio transcoded to AAC) through an ffmpeg child to MediaMTX over RTSP
-(rtph264depay -> h264parse -> appsink -> ffmpeg -c:v copy -f rtsp).
+(rtph264depay -> h264parse -> mpegtsmux -> fdsink -> ffmpeg -c:v copy -f rtsp).
 
 HTTP control API (unchanged from the aiortc version):
   POST /session/{device_id}/start   body {deviceId, liveConfig}
   POST /session/{device_id}/stop
   GET  /health
+  GET  /debug/clock/{device_id}
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ from urllib.parse import quote, urlencode
 import boto3
 from botocore.auth import SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
+from botocore.config import Config
 from botocore.credentials import Credentials
 from aiohttp import web
 import websocket  # websocket-client (sync)
@@ -58,7 +60,7 @@ _LOG = logging.getLogger("telus-gst-bridge")
 
 
 def _env_flag(name: str, default: str = "1") -> bool:
-    return os.environ.get(name, default) not in ("0", "false", "no", "")
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off", "")
 
 
 RTSP_PUBLISH_BASE = os.environ.get("RTSP_PUBLISH_BASE", "rtsp://mediamtx:8554")
@@ -86,8 +88,8 @@ DEVICE_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 # caller could grow threads/ffmpeg children until pids_limit starves the real one.
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "8"))
 
-# Self-healing tuning. The camera caps a live session (~10 min) and then drops
-# it; the bridge must notice and restart instead of serving a dead session.
+# Self-healing tuning. A live session can drop (camera, Wi-Fi, AWS); the
+# bridge must notice and restart instead of serving a dead session.
 STREAM_STALE_SEC = float(os.environ.get("STREAM_STALE_SEC", "8"))    # no frames => stale
 STARTUP_GRACE_SEC = float(os.environ.get("STARTUP_GRACE_SEC", "25"))  # handshake window
 WATCHDOG_INTERVAL_SEC = float(os.environ.get("WATCHDOG_INTERVAL_SEC", "3"))
@@ -114,13 +116,8 @@ STOP_TIMEOUT_SEC = max(float(os.environ.get("STOP_TIMEOUT_SEC", "5")),
                        FFMPEG_KILL_GRACE_SEC + 3.0)
 # Pipe capacity requested with F_SETPIPE_SZ for ffmpeg's stdin. The default
 # 64 KiB is smaller than one 1440x1920 keyframe (~115 KB); 1 MiB lets fdsink
-# hand a whole cluster over in one write.
+# hand a whole keyframe over in one write.
 PIPE_BUFFER_BYTES = int(os.environ.get("PIPE_BUFFER_BYTES", str(1 << 20)))
-# webrtcbin adds its audio and video pads a few ms apart. The Matroska muxer
-# wants every track before it starts, so the first pad starts this
-# timer and the chain is built when the second pad arrives or the timer fires
-# (video-only if audio never showed up).
-PAD_SETTLE_MS = int(os.environ.get("PAD_SETTLE_MS", "1500"))
 # Packet-loss handling on the WebRTC leg. KVS is UDP; a 1440x1920 keyframe is
 # ~115 KB = ~95 RTP packets, so without retransmission a single lost packet
 # destroys the whole keyframe. Measured 2026-11-12 before this: 6 of 50
@@ -137,15 +134,15 @@ AUDIO_LEAD_NS = 100_000_000   # audio may precede the opening keyframe by this m
 CLOCK_TRACE_LEN = int(os.environ.get("CLOCK_TRACE_LEN", "12000"))   # ~7 min of video
 # Drop video frames that follow a lost reference picture until the next
 # keyframe (see _H264Gap). Off = pass everything, as before.
-H264_GAP_GATE = os.environ.get("H264_GAP_GATE", "1").strip().lower() not in ("0", "false", "no", "off")
+H264_GAP_GATE = _env_flag("H264_GAP_GATE")
 
-# Audio (Opus -> AAC). The camera's Opus is muxed, still encoded, into the same
-# Matroska stream as the video (timestamps from the same jitterbuffer, so A/V
-# stay in sync); ffmpeg decodes it, boosts it and encodes AAC for RTSP. If a
-# session fails to come up with audio, the bridge retries WITHOUT audio, so
-# audio can never take video down. Set ENABLE_AUDIO=0 to turn it off entirely.
+# Audio (Opus -> AAC). The camera's Opus is decoded, mixed with a silence
+# source and re-encoded into the same MPEG-TS as the video (both stamped from
+# the smoothed arrival clock, so A/V stay in sync); ffmpeg decodes it, boosts
+# it and encodes AAC for RTSP. The silence source keeps the track alive, so a
+# camera that sends no audio cannot hold video back (see AUDIO_MIX). Set
+# ENABLE_AUDIO=0 to never ask the camera for audio; the track is then silence.
 ENABLE_AUDIO = _env_flag("ENABLE_AUDIO")
-AUDIO_FALLBACK_AFTER = int(os.environ.get("AUDIO_FALLBACK_AFTER", "2"))  # failed reconnects before dropping audio
 # The camera's mic is quiet; boost it (dB) with a limiter so loud bangs don't clip.
 AUDIO_GAIN_DB = float(os.environ.get("AUDIO_GAIN_DB", "15"))
 
@@ -173,7 +170,6 @@ def parse_live_config(payload: dict) -> dict:
         "session_token": creds.get("SessionToken"),
         "wss_endpoint": eps.get("WSS"),
         "https_endpoint": eps.get("HTTPS"),
-        "session_id": cfg.get("sessionId") or str(uuid.uuid4()),
     }
 
 
@@ -186,9 +182,13 @@ def check_endpoints(cfg: dict) -> str | None:
     """Return an error string if a live config points outside AWS KVS."""
     for key in ("wss_endpoint", "https_endpoint"):
         if cfg.get(key) and not endpoint_allowed(cfg[key]):
-            return f"{key} not allowed: {cfg[key][:80]}"
+            return f"{key} not allowed: {str(cfg[key])[:80]}"
     if not cfg.get("wss_endpoint"):
         return "wss_endpoint missing"
+    # region goes into the STUN host name, so it is part of the same rule
+    region = cfg.get("region")
+    if not (isinstance(region, str) and re.fullmatch(r"[a-z0-9-]{1,32}", region)):
+        return "region not allowed"
     return None
 
 
@@ -220,6 +220,12 @@ def get_ice_servers(c: dict, client_id: str) -> list[str]:
             aws_access_key_id=c["access_key"],
             aws_secret_access_key=c["secret_key"],
             aws_session_token=c["session_token"],
+            # botocore's defaults (60 s connect/read, 5 attempts) park the
+            # session thread for minutes on a black-holed network, where
+            # stop() cannot reach it and /health then reports it as wedged.
+            # One retry at 5 s stays inside STARTUP_GRACE_SEC.
+            config=Config(connect_timeout=5, read_timeout=5,
+                          retries={"max_attempts": 1}),
         )
         resp = sig.get_ice_server_config(ChannelARN=c["channel_arn"], ClientId=client_id)
         for ice in resp.get("IceServerList", []):
@@ -248,8 +254,8 @@ _ALL_SESSIONS_LOCK = threading.Lock()
 # Why a container at all: a raw Annex-B pipe carries no timestamps, so ffmpeg used to
 # stamp every frame from the SPS VUI (a fixed 19 fps on this camera) while the
 # real rate is 14-30 fps -- recordings ran fast or slow against their audio and
-# ffmpeg's interleaver held one stream back for seconds. The muxer writes the
-# jitterbuffer's PTS for both tracks into the container; ffmpeg reads them.
+# ffmpeg's interleaver held one stream back for seconds. The muxer writes each
+# track's PTS (see Timestamps below) into the container; ffmpeg reads them.
 #
 # request-keyframe: a PLI goes back to the camera when the depayloader sees RTP
 # loss; wait-for-keyframe: the rest of that GOP is dropped rather than forwarded
@@ -294,7 +300,7 @@ VIDEO_BRANCH = (
 # next-time hook) emits nothing until every pad has a buffer, so a camera that
 # pauses its audio (Opus DTX, Wi-Fi hiccup) used to stall the video with it and
 # past 8 s the watchdog restarted a healthy session (BACKLOG B3). And a session
-# without audio (no pad within PAD_SETTLE_MS, or the video-only fallback)
+# without audio (no audio pad from the camera, or the old video-only fallback)
 # changed MediaMTX's track count under running readers, so go2rtc/Frigate had
 # to reconnect and recordings lost sound (BACKLOG C4). Now the camera's Opus is
 # decoded into a live audiomixer that also has a silence source, and the mix
@@ -444,6 +450,10 @@ class _Pll:
             # outage without a backlog: that gap happened, jump over it
             self.resyncs += 1
             self.late.clear()
+            # ... and out of the rate window: with the hole still in it, T came
+            # out as 8 s / a few frames and the clock ran up to 2 s AHEAD of
+            # arrival after a 2-8 s outage (replayed: 173 ms steps at 20 fps).
+            self.arrivals.clear()
             self.cum = 0.0
             self.pts = max(self.pts + int(floor), arrival_ns)
             return self.pts
@@ -650,9 +660,9 @@ class GstSession:
                  audio: bool = False):
         self._stop_ts = 0.0                # when stop() was first called (0 = running)
         self._ffmpeg_lock = threading.Lock()
+        self._ffmpeg_stdin = None          # held open on /dev/null by _kill_ffmpeg
         self._rtcp_fb_logged = False
         self.nack_negotiated = None        # True/False once the SDP answer is seen
-        self.ffmpeg_exited = False
         self.video_drops = 0               # video AUs dropped because ffmpeg stopped reading
         self.audio_drops = 0
         self._gave_up_logged = False
@@ -664,7 +674,6 @@ class GstSession:
         self.audio_bytes = 0
         self.video_bytes = 0
         self._pads: dict[str, Gst.Pad] = {}  # "video"/"audio" pads from webrtcbin
-        self._settle_id = 0                # GLib timeout waiting for the 2nd pad
         self._chain_built = False
         self._chain = None
         # webrtcbin emits pad-added for audio and video from two streaming
@@ -694,9 +703,8 @@ class GstSession:
         self.audio_rms_db: dict[str, float] = {}   # from the `level` meters
         self._restamped = 0
         self._unstamped = 0                              # packets whose arrival was unknown
-        # Diagnostics: inter-arrival histograms at two points (see /health).
-        self._hist = {"nicesrc": _Hist(), "jb_in": _Hist()}
-        self._nicesrc_probed = False
+        # Diagnostics: inter-arrival histogram at the jitterbuffer (see /health).
+        self._hist = {"jb_in": _Hist()}
         self.device_id = device_id
         self.cfg = cfg
         self.publish_url = publish_url
@@ -723,7 +731,17 @@ class GstSession:
         return (
             self.started
             and (time.time() - self.last_sample_ts) < STREAM_STALE_SEC
+            and self._thread.is_alive()
         )
+
+    def is_proven(self) -> bool:
+        """Healthy for longer than a handshake: only this clears the reconnect
+        counter. `started` is set when the video pad links, before any frame
+        reaches ffmpeg, so a session that links and then dies downstream
+        (MediaMTX down, ffmpeg's probe failing) looked healthy for a few
+        seconds every time, the counter went back to 0 and the camera was
+        dialled every ~11 s for as long as the fault lasted."""
+        return self.is_healthy() and (time.time() - self.created_ts) > STARTUP_GRACE_SEC
 
     def is_connecting(self) -> bool:
         """True during the initial handshake grace, before frames arrive."""
@@ -771,17 +789,28 @@ class GstSession:
 
         Closing the pipe matters more than the signal: ffmpeg 5.1 blocked in
         read() does not act on SIGTERM, but EOF makes it finish. fdsink holds
-        the same fd number; after the close it errors out (EBADF/EPIPE), which
-        ends the GLib loop via the bus -- fine, the session is stopping."""
+        the same fd NUMBER and keeps writing to it until the pipeline is NULL,
+        so the number is not freed here (the next socket or file opened in
+        this process would get it, and the stream with it): /dev/null is put
+        in its place, which closes the pipe all the same, and _run closes the
+        number once the pipeline is down."""
         with self._ffmpeg_lock:
             proc, self.ffmpeg = self.ffmpeg, None
         if proc is None:
             return
         try:
             if proc.stdin:
-                proc.stdin.close()
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, proc.stdin.fileno())
+                finally:
+                    os.close(null)
+                self._ffmpeg_stdin = proc.stdin
         except Exception:
-            pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -799,7 +828,6 @@ class GstSession:
                     pass
             except Exception:
                 pass
-        self.ffmpeg_exited = True
 
     def ffmpeg_alive(self) -> bool:
         proc = self.ffmpeg
@@ -853,6 +881,9 @@ class GstSession:
             self._run_inner()
         finally:
             self._teardown()
+            stdin, self._ffmpeg_stdin = self._ffmpeg_stdin, None
+            if stdin is not None:
+                stdin.close()   # fdsink is gone; see _kill_ffmpeg
 
     def _run_inner(self):
         dev = self.device_id
@@ -1063,7 +1094,7 @@ class GstSession:
             except Exception as err:  # noqa: BLE001
                 _LOG.warning("[%s] ws send err: %s", self.device_id, err)
 
-    # ---- incoming media -> matroskamux -> fdsink -> ffmpeg -> RTSP publish ----
+    # ---- incoming media -> mpegtsmux -> fdsink -> ffmpeg -> RTSP publish ----
     def _on_pad(self, webrtc, pad):
         """Every webrtcbin src pad must be linked before this handler returns:
         the first RTP buffer is pushed right after pad-added, and a push on an
@@ -1071,8 +1102,8 @@ class GstSession:
         audio pad arrives ~1 ms after the video pad, and waiting for it killed
         every session). So the whole chain, including the muxer's request pad
         for a track that has not arrived yet, is built on the FIRST pad; later
-        pads just link in. If a wanted track never arrives, _on_settle_timeout
-        releases its muxer pad so the header can be written without it."""
+        pads just link in. An audio pad that never arrives costs nothing: the
+        silence source keeps the audio track alive (/health: audio_source)."""
         if pad.direction != Gst.PadDirection.SRC:
             return
         caps = pad.get_current_caps()
@@ -1110,39 +1141,13 @@ class GstSession:
                 self.last_sample_ts = time.time()
                 self.started = True
                 self.started_evt.set()
-            want = {"video", "audio"} if self.audio else {"video"}
-            if want <= set(self._pads):
-                if self._settle_id:
-                    GLib.source_remove(self._settle_id)
-                    self._settle_id = 0
-            elif not self._settle_id:
-                self._settle_id = GLib.timeout_add(PAD_SETTLE_MS, self._on_settle_timeout)
-
-    def _on_settle_timeout(self):
-        self._settle_id = 0
-        if self._stopping.is_set() or not self._chain_built or self._chain is None:
-            return False
-        with self._pad_lock:
-            self._settle_locked()
-        return False
-
-    def _settle_locked(self) -> None:
-        if "audio" not in self._pads and self.audio:
-            # The silence source already feeds the mixer, so the stream is
-            # publishing with a (silent) audio track; a late audio pad simply
-            # joins the mix when it arrives.
-            _LOG.warning("[%s] audio pad did not arrive within %d ms; audio is silence until it does",
-                         self.device_id, PAD_SETTLE_MS)
-        if "video" not in self._pads:
-            _LOG.warning("[%s] no video pad within %d ms of the first pad",
-                         self.device_id, PAD_SETTLE_MS)
 
     def _build_chain(self) -> bool:
         """Spawn ffmpeg and create mpegtsmux -> fdsink plus a branch (with a
         ghost sink pad) for every expected track. Returns False on failure."""
         self._chain_built = True
         try:
-            proc = subprocess.Popen(self._ffmpeg_cmd(audio=self.audio),
+            proc = subprocess.Popen(self._ffmpeg_cmd(),
                                     stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         except Exception as err:  # noqa: BLE001
             # ENOMEM / EAGAIN at pids_limit: the session never reaches
@@ -1207,7 +1212,6 @@ class GstSession:
 
     def _on_new_jitterbuffer(self, rtpbin, jb, session, ssrc):
         self._arrival[ssrc] = {}
-        self._probe_nicesrc_once()
         jb.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, self._on_rtp_in, ssrc)
         jb.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._on_rtp_out, ssrc)
         _LOG.info("[%s] jitterbuffer for ssrc %u: arrival-time stamping on", self.device_id, ssrc)
@@ -1224,29 +1228,6 @@ class GstSession:
             return (d[2] << 8) | d[3]
         finally:
             buf.unmap(m)
-
-    def _probe_nicesrc_once(self) -> None:
-        """Find webrtcbin's nicesrc element(s) and histogram their output."""
-        if self._nicesrc_probed or self.webrtc is None:
-            return
-        self._nicesrc_probed = True
-        it = self.webrtc.iterate_recurse()
-        while True:
-            res, elem = it.next()
-            if res == Gst.IteratorResult.DONE:
-                break
-            if res != Gst.IteratorResult.OK:
-                continue
-            if elem.get_factory() and elem.get_factory().get_name() == "nicesrc":
-                pad = elem.get_static_pad("src")
-                if pad is not None:
-                    pad.add_probe(Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST,
-                                  self._on_nicesrc_buf, None)
-                    _LOG.info("[%s] diagnostics probe on %s", self.device_id, elem.get_name())
-
-    def _on_nicesrc_buf(self, pad, info, _):
-        self._hist["nicesrc"].tick(self._running_time())
-        return Gst.PadProbeReturn.OK
 
     def _on_rtp_in(self, pad, info, ssrc):
         now = self._running_time()
@@ -1402,9 +1383,9 @@ class GstSession:
     def _on_audio_overrun(self, queue):
         self.audio_drops += 1
 
-    def _ffmpeg_cmd(self, audio: bool) -> list[str]:
-        """ffmpeg reads the MPEG-TS stream on stdin (video + optional Opus
-        audio, timestamps from the jitterbuffer), copies the video, decodes/
+    def _ffmpeg_cmd(self) -> list[str]:
+        """ffmpeg reads the MPEG-TS stream on stdin (video + the mixer's Opus
+        audio, arrival-time timestamps), copies the video, decodes/
         boosts/AAC-encodes the audio and publishes RTSP to MediaMTX.
         -max_interleave_delta bounds how long the muxer may hold one stream
         waiting for the other (default 10 s)."""
@@ -1421,11 +1402,10 @@ class GstSession:
                "-analyzeduration", "1000000", "-probesize", "2000000",
                "-f", "mpegts", "-i", "pipe:0", "-map", "0:v", "-c:v", "copy"]
         # The TS always carries one audio track (the mixer's output, silence
-        # when the camera sends none or `audio` is False), so MediaMTX's track
+        # when the camera sends none or was not asked), so MediaMTX's track
         # count never changes under its readers.
         # aresample=async=1: keeps the output clock monotonic across the
         # occasional backward jump instead of ffmpeg rewriting timestamps.
-        del audio  # kept in the signature for the callers and tests
         cmd += ["-map", "0:a",
                 "-filter:a", "aresample=async=1:min_hard_comp=0.100:first_pts=0,"
                              f"volume={AUDIO_GAIN_DB}dB,alimiter=limit=0.9:level=disabled",
@@ -1476,15 +1456,8 @@ def _stop_session(sess: GstSession, timeout: float = STOP_TIMEOUT_SEC) -> None:
                      sess.device_id, timeout)
 
 
-def _spawn_session(device_id, cfg, pub, read_url, attempts=0, audio=None) -> GstSession:
-    # Audio only on fresh/early sessions; after repeated failures fall back to
-    # video-only so audio can never keep video from coming up. `audio` forces
-    # the choice (an HA-initiated retry after give-up is not an audio problem).
-    use_audio = ENABLE_AUDIO and (attempts < AUDIO_FALLBACK_AFTER if audio is None else audio)
-    if ENABLE_AUDIO and not use_audio:
-        _LOG.info("[%s] audio disabled for this attempt (fallback to video-only)",
-                  device_id)
-    sess = GstSession(device_id, cfg, pub, read_url, audio=use_audio)
+def _spawn_session(device_id, cfg, pub, read_url, attempts=0) -> GstSession:
+    sess = GstSession(device_id, cfg, pub, read_url, audio=ENABLE_AUDIO)
     sess.reconnect_attempts = attempts
     SESSIONS[device_id] = sess
     sess.start()
@@ -1523,30 +1496,35 @@ async def handle_start(request: web.Request) -> web.Response:
     spawn_attempts = 0
     with SESSIONS_LOCK:
         existing = SESSIONS.get(device_id)
-        if existing and existing._thread.is_alive():
+        if existing:
             # Always take HA's fresh credentials: the watchdog's auto-reconnects
             # use `cfg`, and until 2026-11-12 they kept the original (expiring)
             # creds while every refresh HA sent was thrown away.
             existing.cfg = cfg
             if existing.is_healthy():
-                existing.reconnect_attempts = 0  # flowing: a clean slate
+                if existing.is_proven():
+                    existing.reconnect_attempts = 0  # flowing: a clean slate
                 _LOG.info("[%s] start: reusing healthy session, credentials refreshed", device_id)
                 return web.json_response({"rtsp_url": read_url, "reused": True, "started": True})
-            if existing.is_connecting():
+            if existing._thread.is_alive() and existing.is_connecting():
                 # Still in its handshake grace; the attempt counter is NOT
                 # reset here (that made a dead camera retry forever).
                 _LOG.info("[%s] start: reusing connecting session, credentials refreshed", device_id)
                 return web.json_response({"rtsp_url": read_url, "reused": True, "started": False})
-            if existing.reconnect_attempts >= MAX_AUTO_RECONNECTS:
+            # Not reusable. The replacement inherits the attempt count, and the
+            # give-up backoff applies whether or not the old thread is still
+            # around: a session whose thread had exited (pipeline error) used
+            # to skip both, so HA's /start every minute handed the watchdog
+            # six fresh attempts each time and give-up was never reached.
+            # After give-up: one HA-initiated attempt per backoff period.
+            spawn_attempts = existing.reconnect_attempts
+            if spawn_attempts >= MAX_AUTO_RECONNECTS:
                 age = time.time() - existing.created_ts
                 if age < RESTART_BACKOFF_SEC:
                     _LOG.info("[%s] start: gave up %.0fs ago; next attempt in %.0fs",
                               device_id, age, RESTART_BACKOFF_SEC - age)
                     return web.json_response({"rtsp_url": read_url, "reused": True,
                                               "started": False, "backoff": True})
-                # One HA-initiated attempt per backoff period; it inherits the
-                # give-up state so the watchdog does not add six more.
-                spawn_attempts = MAX_AUTO_RECONNECTS
         if existing is None and len(SESSIONS) >= MAX_SESSIONS:
             return web.json_response({"error": "too many sessions"}, status=429)
         old = SESSIONS.pop(device_id, None)
@@ -1556,8 +1534,15 @@ async def handle_start(request: web.Request) -> web.Response:
         await asyncio.get_running_loop().run_in_executor(None, _stop_session, old)
 
     with SESSIONS_LOCK:
-        sess = _spawn_session(device_id, cfg, pub, read_url, attempts=spawn_attempts,
-                              audio=True if spawn_attempts else None)
+        cur = SESSIONS.get(device_id)
+        if cur is not None:
+            # A second /start for this camera spawned while we were stopping
+            # `old`. Spawning here too would overwrite its entry and leave it
+            # running where neither the watchdog nor /stop can find it.
+            cur.cfg = cfg
+            return web.json_response({"rtsp_url": read_url, "reused": True,
+                                      "started": cur.started})
+        sess = _spawn_session(device_id, cfg, pub, read_url, attempts=spawn_attempts)
         if old is not None:
             sess.reconnects_total = old.reconnects_total
     # Wait (off the event loop) until the video pad is linked, at most 12 s.
@@ -1569,7 +1554,7 @@ async def handle_start(request: web.Request) -> web.Response:
 def _reap_stopped_sessions() -> None:
     """Forget sessions that are fully gone; kill the ffmpeg of any session that
     was stopped but whose thread is still around (a wedged pipeline teardown
-    must never keep a child process, its pipes or a writer thread alive)."""
+    must never keep a child process or its pipes alive)."""
     with _ALL_SESSIONS_LOCK:
         sessions = list(_ALL_SESSIONS)
     now = time.time()
@@ -1614,6 +1599,49 @@ def _process_metrics() -> dict:
     }
 
 
+def _watchdog_tick() -> None:
+    _reap_stopped_sessions()
+    with SESSIONS_LOCK:
+        items = list(SESSIONS.items())
+    now = time.time()
+    for dev, sess in items:
+        if sess.is_healthy():
+            if sess.is_proven():
+                sess.reconnect_attempts = 0  # flowing again -> reset counter
+            continue
+        if sess.is_connecting():
+            continue  # still in handshake grace
+        # Dead in one of three ways: the thread exited (setup crash or
+        # pipeline error), it never produced a frame within the grace
+        # (signaling/ICE/ffmpeg failure -- previously skipped forever),
+        # or it started and then went quiet past the stale window.
+        if not sess._thread.is_alive():
+            why = "thread exited"
+        elif not sess.started:
+            why = f"never started ({now - sess.created_ts:.0f}s)"
+        elif (now - sess.last_sample_ts) > STREAM_STALE_SEC:
+            why = f"no frames {now - sess.last_sample_ts:.1f}s"
+        else:
+            continue
+        if sess.reconnect_attempts >= MAX_AUTO_RECONNECTS:
+            if not sess._gave_up_logged:
+                sess._gave_up_logged = True
+                _LOG.warning("[%s] gave up after %d/%d auto-reconnects (%s); "
+                             "stream stays dark until the integration's next "
+                             "/start brings fresh credentials",
+                             dev, sess.reconnect_attempts, MAX_AUTO_RECONNECTS, why)
+            continue  # give up until a fresh /start resets us
+        attempts = sess.reconnect_attempts + 1
+        _LOG.info("[%s] stale (%s) -> auto-reconnect %d/%d",
+                  dev, why, attempts, MAX_AUTO_RECONNECTS)
+        cfg, pub, read_url = sess.cfg, sess.publish_url, sess.read_url
+        _stop_session(sess)
+        with SESSIONS_LOCK:
+            if SESSIONS.get(dev) is sess:  # not replaced by HA meanwhile
+                new = _spawn_session(dev, cfg, pub, read_url, attempts=attempts)
+                new.reconnects_total = sess.reconnects_total + 1
+
+
 def _watchdog() -> None:
     """Heal sessions without waiting for HA: if video has stopped flowing,
     restart the session using the stored (still-valid) credentials. After
@@ -1625,47 +1653,9 @@ def _watchdog() -> None:
         time.sleep(WATCHDOG_INTERVAL_SEC)
         WATCHDOG_LAST_TICK = time.time()
         try:
-            _reap_stopped_sessions()
-            with SESSIONS_LOCK:
-                items = list(SESSIONS.items())
-            now = time.time()
-            for dev, sess in items:
-                if sess.is_healthy():
-                    sess.reconnect_attempts = 0  # flowing again -> reset counter
-                    continue
-                if sess.is_connecting():
-                    continue  # still in handshake grace
-                # Dead in one of three ways: the thread exited (setup crash or
-                # pipeline error), it never produced a frame within the grace
-                # (signaling/ICE/ffmpeg failure -- previously skipped forever),
-                # or it started and then went quiet past the stale window.
-                if not sess._thread.is_alive():
-                    why = "thread exited"
-                elif not sess.started:
-                    why = f"never started ({now - sess.created_ts:.0f}s)"
-                elif (now - sess.last_sample_ts) > STREAM_STALE_SEC:
-                    why = f"no frames {now - sess.last_sample_ts:.1f}s"
-                else:
-                    continue
-                if sess.reconnect_attempts >= MAX_AUTO_RECONNECTS:
-                    if not sess._gave_up_logged:
-                        sess._gave_up_logged = True
-                        _LOG.warning("[%s] gave up after %d/%d auto-reconnects (%s); "
-                                     "stream stays dark until Home Assistant re-opens "
-                                     "the camera with fresh credentials",
-                                     dev, sess.reconnect_attempts, MAX_AUTO_RECONNECTS, why)
-                    continue  # give up until a fresh /start resets us
-                attempts = sess.reconnect_attempts + 1
-                _LOG.info("[%s] stale (%s) -> auto-reconnect %d/%d",
-                          dev, why, attempts, MAX_AUTO_RECONNECTS)
-                cfg, pub, read_url = sess.cfg, sess.publish_url, sess.read_url
-                _stop_session(sess)
-                with SESSIONS_LOCK:
-                    if SESSIONS.get(dev) is sess:  # not replaced by HA meanwhile
-                        new = _spawn_session(dev, cfg, pub, read_url, attempts=attempts)
-                        new.reconnects_total = sess.reconnects_total + 1
-        except Exception as err:  # noqa: BLE001
-            _LOG.warning("watchdog error: %s", err)
+            _watchdog_tick()
+        except Exception:  # noqa: BLE001
+            _LOG.exception("watchdog error")
 
 
 WATCHDOG_LAST_TICK = 0.0
@@ -1735,6 +1725,9 @@ async def handle_health(request: web.Request) -> web.Response:
             # after them (until the next keyframe)
             "frame_gaps": s._frame_gaps,
             "gap_frames_dropped": s._gap_dropped,
+            # false = the SPS could not be read (or the gate is off): the two
+            # counters above stay 0 then, exactly as on a clean stream
+            "gap_gate_armed": H264_GAP_GATE and s._gap.bits is not None,
             # the presentation clock jumped (outage without a backlog)
             "clock_resyncs": {k: p.resyncs for k, p in s._pll.items()},
             # which track starved tells a mux stall from a camera outage

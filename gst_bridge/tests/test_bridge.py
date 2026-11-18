@@ -1,16 +1,22 @@
-"""Bridge unit tests. Run INSIDE the bridge image (GStreamer + ffmpeg present):
+"""Bridge unit tests. Run INSIDE the bridge's test image (the runtime image has
+no x264enc). The second mount puts the working-tree module over the copy baked
+into the image, so a re-run without a rebuild tests the code being edited:
 
-    cd gst_bridge && docker compose build && \
+    cd gst_bridge && docker build --target test -t gst_bridge-test . && \
     docker run --rm --init --ulimit nofile=65536:65536 -v "$PWD/tests:/t:ro" \
-        gst_bridge-bridge python3 -I -m unittest discover -s /t -v
+        -v "$PWD/telus_gst_bridge.py:/app/telus_gst_bridge.py:ro" \
+        gst_bridge-test python3 -I -m unittest discover -s /t -v
 
 Stdlib unittest only: the image has no pytest.
 """
+import asyncio
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -36,11 +42,27 @@ def ffprobe_packets(path, stream):
 class KillFfmpeg(unittest.TestCase):
     def test_child_blocked_in_read_is_gone(self):
         s = mk()
-        s.ffmpeg = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE)
+        proc = s.ffmpeg = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE)
         t0 = time.monotonic(); s._kill_ffmpeg(); dt = time.monotonic() - t0
         self.assertIsNone(s.ffmpeg)
         self.assertLess(dt, b.FFMPEG_KILL_GRACE_SEC + 3)
-        self.assertFalse(s.ffmpeg_alive())
+        self.assertIsNotNone(proc.poll(), "the child is still running")
+
+    def test_kill_gives_eof_and_keeps_the_fd_number_taken(self):
+        """fdsink writes to ffmpeg's stdin by fd NUMBER until the pipeline is
+        NULL. The kill must end the pipe (EOF is what stops ffmpeg) without
+        freeing the number, or the next socket opened in the process gets the
+        stream written into it."""
+        s = mk()
+        # ignores SIGTERM, so only EOF on stdin can end it before the grace
+        proc = s.ffmpeg = subprocess.Popen(["sh", "-c", 'trap "" TERM; cat >/dev/null'],
+                                           stdin=subprocess.PIPE)
+        fd = proc.stdin.fileno()
+        time.sleep(0.2)
+        t0 = time.monotonic(); s._kill_ffmpeg(); dt = time.monotonic() - t0
+        self.assertEqual(proc.poll(), 0, "the child did not end on EOF")
+        self.assertLess(dt, b.FFMPEG_KILL_GRACE_SEC - 0.5)
+        self.assertTrue(stat.S_ISCHR(os.fstat(fd).st_mode), "fd number was freed or is still the pipe")
 
     def test_child_ignoring_sigterm_is_killed(self):
         s = mk()
@@ -56,22 +78,24 @@ class KillFfmpeg(unittest.TestCase):
     def test_real_ffmpeg_blocked_on_empty_stdin_and_stop(self):
         """Production argv, nothing ever written: stop() must take it down."""
         s = mk()
-        cmd = s._ffmpeg_cmd(audio=True)
+        cmd = s._ffmpeg_cmd()
         self.assertEqual(cmd[-5:], ["-f", "rtsp", "-rtsp_transport", "tcp", s.publish_url])
         cmd = cmd[:-5] + ["-f", "null", "-"]
-        s.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = s.ffmpeg = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
         time.sleep(1.5)
-        self.assertIsNone(s.ffmpeg.poll(), "ffmpeg should be waiting on stdin")
+        self.assertIsNone(proc.poll(), "ffmpeg should be waiting on stdin")
         t0 = time.monotonic(); s.stop(); dt = time.monotonic() - t0
         self.assertIsNone(s.ffmpeg)
         self.assertLess(dt, b.FFMPEG_KILL_GRACE_SEC + 4)
+        self.assertIsNotNone(proc.poll(), "ffmpeg is still running")
 
     def test_reaper_kills_stopped_sessions_child(self):
         s = mk()
-        s.ffmpeg = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE)
+        proc = s.ffmpeg = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE)
         s._stop_ts = time.time() - 100
         b._reap_stopped_sessions()
         self.assertIsNone(s.ffmpeg)
+        self.assertIsNotNone(proc.poll(), "the child is still running")
         self.assertEqual(b._process_metrics()["ffmpeg_children"], 0)
 
     def test_grow_pipe(self):
@@ -138,7 +162,7 @@ class MediaChain(unittest.TestCase):
     def test_ffmpeg_preserves_timestamps_from_ts(self):
         """Production argv with the RTSP output swapped for a Matroska file (any muxer that keeps PTS)."""
         s = mk()
-        cmd = s._ffmpeg_cmd(audio=True)
+        cmd = s._ffmpeg_cmd()
         out = os.path.join(self.tmp, "remux.mkv")
         cmd = cmd[:-5] + ["-y", "-f", "matroska", out]
         with open(self.mkv, "rb") as fh:
@@ -242,7 +266,7 @@ class MediaChain(unittest.TestCase):
             # the depayloader's own gate is OFF here so the session's gate is
             # what is under test (in production both are on)
             "rtph264depay name=vdepay request-keyframe=false wait-for-keyframe=false ! "
-            "video/x-h264,alignment=au ! fakesink name=sink")
+            "video/x-h264,stream-format=avc,alignment=au ! fakesink name=sink")
         enc_src = pipe.get_by_name("enc").get_static_pad("src")
         state = {"n": 0, "kf_requests": 0, "passed": []}
 
@@ -279,6 +303,10 @@ class MediaChain(unittest.TestCase):
         self.assertTrue(sess._kf_seen)
         # the encoder honoured the request well before its 30-frame interval
         self.assertLess(sess._pre_kf_dropped, 25, sess._pre_kf_dropped)
+        # production framing (AVC), so the frame_num parser ran on real
+        # encoder output: it read the SPS and saw no gap in a clean stream
+        self.assertIsNotNone(sess._gap.bits, "SPS not read from the depayloader's codec_data")
+        self.assertEqual(sess._frame_gaps, 0)
 
 
     def test_stream_opens_with_sps_pps_even_without_sprop(self):
@@ -426,8 +454,8 @@ class MediaChain(unittest.TestCase):
         # the audio track exists even without a camera audio pad (BACKLOG C4)
         self.assertIn("audiomixer", b.build_chain(7, False))
         self.assertIn("mux.sink_65", b.build_chain(7, False))
-        self.assertIn("-map", b.GstSession("d", {}, "rtsp://x", "rtsp://x", audio=False)._ffmpeg_cmd(False))
-        self.assertIn("0:a", b.GstSession("d", {}, "rtsp://x", "rtsp://x", audio=False)._ffmpeg_cmd(False))
+        self.assertIn("-map", b.GstSession("d", {}, "rtsp://x", "rtsp://x", audio=False)._ffmpeg_cmd())
+        self.assertIn("0:a", b.GstSession("d", {}, "rtsp://x", "rtsp://x", audio=False)._ffmpeg_cmd())
 
 
 class Pll(unittest.TestCase):
@@ -519,6 +547,15 @@ class Pll(unittest.TestCase):
         self.assertEqual(pll.resyncs, 1)
         self.assertGreater(first - last, 5_500_000_000)
         self.assertLess(abs(first - t), 0.1e9)
+        # ... and the hole is not rate information: with it still inside the
+        # 8 s window the frames after it were spaced 173 ms and stamped up to
+        # 1.9 s later than they arrived.
+        prev = first
+        for _ in range(200):
+            t += 50_000_000; out = pll.update(t)
+            self.assertLessEqual(out, t + 100_000_000, f"{(out - t) / 1e6:.0f} ms ahead of arrival")
+            self.assertLess(abs(out - prev - 50_000_000), 0.30 * 50_000_000, f"{(out - prev) / 1e6:.0f} ms step")
+            prev = out
 
     def test_lost_frames_are_caught_up_gently(self):
         """Frames lost for good leave the clock behind. Half a second behind
@@ -737,8 +774,12 @@ class LiveConfig(unittest.TestCase):
             self.assertTrue(b.endpoint_allowed(u), u)
         for u in bad:
             self.assertFalse(b.endpoint_allowed(u), u)
-        cfg = {"wss_endpoint": ok[0], "https_endpoint": ok[1]}
+        cfg = {"wss_endpoint": ok[0], "https_endpoint": ok[1], "region": "ca-central-1"}
         self.assertIsNone(b.check_endpoints(cfg))
+        # region ends up in the STUN host name
+        for region in ("x.attacker.net:3478?", 123, None):
+            self.assertEqual(b.check_endpoints({**cfg, "region": region}), "region not allowed", region)
+        self.assertIn("wss_endpoint", b.check_endpoints({**cfg, "wss_endpoint": 123}))   # was a TypeError (HTTP 500)
         self.assertIn("https_endpoint", b.check_endpoints({**cfg, "https_endpoint": bad[0]}))
         self.assertIn("missing", b.check_endpoints({"https_endpoint": ok[1]}))
 
@@ -761,6 +802,137 @@ class LiveConfig(unittest.TestCase):
         self.assertTrue(b.DEVICE_ID_RE.fullmatch("db-C0F5358935AC"))
         for bad in ("a/b", "a b", "x%0d%0a", "a?b", "", "x" * 65):
             self.assertIsNone(b.DEVICE_ID_RE.fullmatch(bad), bad)
+
+
+class Reconnects(unittest.TestCase):
+    """The watchdog / handle_start state machine: attempt counting, give-up,
+    backoff and session replacement (the 806-offers class). Real GstSession
+    objects whose thread is replaced by a flag and which never start."""
+
+    class _Thread:
+        def __init__(self, alive):
+            self.alive = alive
+
+        def is_alive(self):
+            return self.alive
+
+    class _Req:
+        match_info = {"device_id": "dev"}
+        headers = {}
+
+        async def json(self):
+            return LiveConfig.PAYLOAD
+
+    def setUp(self):
+        self.spawned, self.stopped = [], []
+        self.linked = False      # what a spawned session does: nothing / link a pad and die
+        test = self
+
+        def start(sess):
+            test.spawned.append(sess)
+            sess._thread = test._Thread(False)
+            if test.linked:
+                sess.started = True
+                sess.last_sample_ts = time.time()
+            sess.started_evt.set()
+
+        self.saved = (b.GstSession.start, b._stop_session, b.BRIDGE_TOKEN)
+        b.GstSession.start = start
+        b._stop_session = self.stopped.append
+        b.BRIDGE_TOKEN = ""
+        b.SESSIONS.clear()
+
+    def tearDown(self):
+        b.GstSession.start, b._stop_session, b.BRIDGE_TOKEN = self.saved
+        b.SESSIONS.clear()
+        b._ALL_SESSIONS[:] = [s for s in b._ALL_SESSIONS if s.device_id != "dev"]
+
+    def _session(self, alive, attempts, started=False, age=0.0):
+        s = mk()
+        s._thread = self._Thread(alive)
+        s.reconnect_attempts = attempts
+        s.created_ts = time.time() - age
+        if started:
+            s.started = True
+            s.last_sample_ts = time.time()
+        b.SESSIONS["dev"] = s
+        return s
+
+    def _start(self):
+        return json.loads(asyncio.run(b.handle_start(self._Req())).text)
+
+    def test_only_a_proven_session_clears_the_counter(self):
+        """A linked video pad is not a working stream: the counter survives
+        until the session has outlived its handshake grace."""
+        s = self._session(alive=True, attempts=3, started=True)
+        b._watchdog_tick()
+        self.assertEqual(s.reconnect_attempts, 3)
+        self.assertTrue(self._start()["reused"])
+        self.assertEqual(s.reconnect_attempts, 3)
+        s.created_ts = time.time() - b.STARTUP_GRACE_SEC - 5
+        b._watchdog_tick()
+        self.assertEqual(s.reconnect_attempts, 0)
+        self.assertEqual(self.spawned, [])
+
+    def test_sessions_that_link_and_die_end_in_give_up(self):
+        """MediaMTX down / ffmpeg's probe failing: every session links its
+        video pad and its thread ends. Six reconnects, then nothing."""
+        self.linked = True
+        self._session(alive=False, attempts=0, started=True)
+        for _ in range(b.MAX_AUTO_RECONNECTS + 4):
+            b._watchdog_tick()
+        self.assertEqual(len(self.spawned), b.MAX_AUTO_RECONNECTS)
+        self.assertEqual(b.SESSIONS["dev"].reconnect_attempts, b.MAX_AUTO_RECONNECTS)
+        self.assertTrue(b.SESSIONS["dev"]._gave_up_logged)
+        self.assertFalse(b.SESSIONS["dev"].is_healthy(), "a dead thread is not healthy")
+
+    def test_start_honours_give_up_when_the_thread_has_exited(self):
+        s = self._session(alive=False, attempts=b.MAX_AUTO_RECONNECTS, age=b.STARTUP_GRACE_SEC + 5)
+        self.assertTrue(self._start().get("backoff"))
+        self.assertEqual((self.spawned, self.stopped), ([], []))
+        self.assertIs(b.SESSIONS["dev"], s)
+        # short of give-up the replacement inherits the count
+        s.reconnect_attempts = 3
+        self.assertNotIn("backoff", self._start())
+        self.assertEqual(self.stopped, [s])
+        self.assertEqual([x.reconnect_attempts for x in self.spawned], [3])
+        self.assertIs(b.SESSIONS["dev"], self.spawned[0])
+        # past the backoff: one attempt, still at the give-up count, so the
+        # watchdog adds none of its own
+        s = self._session(alive=False, attempts=b.MAX_AUTO_RECONNECTS, age=b.RESTART_BACKOFF_SEC + 1)
+        self.assertNotIn("backoff", self._start())
+        self.assertEqual(self.spawned[-1].reconnect_attempts, b.MAX_AUTO_RECONNECTS)
+        self.spawned[-1].created_ts -= b.STARTUP_GRACE_SEC + 5
+        b._watchdog_tick()
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_overlapping_starts_leave_one_session(self):
+        """The second /start arrives while the first is still stopping the old
+        session. Both used to spawn; the loser stayed up, out of SESSIONS,
+        where nothing ever stopped it."""
+        old = self._session(alive=False, attempts=0, age=b.STARTUP_GRACE_SEC + 5)
+        stopping, release = threading.Event(), threading.Event()
+
+        def slow_stop(sess):
+            self.stopped.append(sess)
+            stopping.set()
+            release.wait(10)
+        b._stop_session = slow_stop
+
+        async def go():
+            loop = asyncio.get_running_loop()
+            first = asyncio.ensure_future(b.handle_start(self._Req()))
+            await loop.run_in_executor(None, stopping.wait, 10)
+            second = await b.handle_start(self._Req())
+            release.set()
+            return json.loads((await first).text), json.loads(second.text)
+
+        first, second = asyncio.run(go())
+        self.assertEqual(self.stopped, [old])
+        self.assertEqual(len(self.spawned), 1, "two sessions for one camera")
+        self.assertIs(b.SESSIONS["dev"], self.spawned[0])
+        self.assertTrue(first.get("reused"))
+        self.assertNotIn("reused", second)
 
 
 if __name__ == "__main__":
