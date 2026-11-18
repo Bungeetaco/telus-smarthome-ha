@@ -15,6 +15,13 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       MTX_PROTOCOLS: tcp
+      # The bridge publishes and HA/Frigate read over RTSP only. MediaMTX's
+      # other listeners default to ON, on every interface, with anonymous
+      # read AND publish (RTMP 1935, HLS 8888, WebRTC 8889, SRT 8890).
+      MTX_RTMP: "no"
+      MTX_HLS: "no"
+      MTX_WEBRTC: "no"
+      MTX_SRT: "no"
     mem_limit: 256m
     memswap_limit: 256m        # no swap: hitting the limit => OOM-kill => restart
     cpus: 1.0
@@ -50,11 +57,12 @@ services:
       # LAN IP, reachable from HA. Set LAN_IP in a .env file (see .env.example).
       RTSP_READ_BASE: rtsp://${LAN_IP:-127.0.0.1}:8554
       BRIDGE_PORT: "8787"
-      # Audio (Opus -> AAC). Set to "0" to go back to video-only.
+      # Audio (Opus -> AAC). "0" = never ask the camera for audio; the stream
+      # then carries a silent track.
       ENABLE_AUDIO: "${ENABLE_AUDIO:-1}"
       # Mic boost in dB (camera mic is quiet). 0 = none. Try 10-25.
       AUDIO_GAIN_DB: "${AUDIO_GAIN_DB:-15}"
-      # Shared secret for /session/* (X-Bridge-Token). Empty = unauthenticated;
+      # Shared secret for /session/* and /debug/clock (X-Bridge-Token). Empty = unauthenticated;
       # set it in .env and in the integration's "bridge token" option.
       BRIDGE_TOKEN: "${BRIDGE_TOKEN:-}"
       # How late (ms) the camera's audio may arrive before the mixer fills the

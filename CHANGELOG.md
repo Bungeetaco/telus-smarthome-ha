@@ -6,7 +6,237 @@ breaking changes between minor versions until the API surface stabilizes.
 
 ## [Unreleased]
 
-### Fixed (gst_bridge)
+## [0.15.0] — 2026-11-18
+
+Findings of the 2026-11-17 audit; one row per finding with its status is in
+`docs/BACKLOG.md`. Integration code changes need a full Home Assistant
+restart, not a config-entry reload.
+
+### Fixed (integration) — audit 2026-11-17
+- **The 24/7 feed stayed dark after the bridge gave up or was restarted,
+  until a person opened the camera.** `stream_source()` was the only caller
+  of `/start`, and Home Assistant calls it only when somebody views the
+  camera; Frigate reads MediaMTX directly and never does. The camera entity
+  now listens to the 30 s bridge-health poll and posts a fresh `/start`
+  (new TELUS live config) when the bridge is reachable, TELUS reports the
+  camera online and the bridge has no healthy session for it. At most one
+  per 300 s, or per 150 s once the bridge reports `gave_up`, counted from any
+  start (a `/start` that found nothing listening on the bridge port does not
+  count, so the next health poll that reaches the bridge retries). Every
+  enabled camera entity is covered, opened through HA or not, so
+  the feed also returns after a host reboot that brings Home Assistant and
+  the bridge up together with no session.
+- **One failed re-login stopped polling for good.** The login POST treated
+  every non-2xx status as bad credentials, so a single 502 or 429 from the
+  TELUS login gateway during a token refresh became `ConfigEntryAuthFailed`,
+  and the config flow had no reauth step to recover with. Now a 4xx other
+  than 408/429 means the password was rejected: polling stops, a **reauth
+  prompt** asks for the password only, and the client sends TELUS nothing
+  further until it is answered or the entry is reloaded (the clip timer and
+  every stream open would otherwise re-send the rejected password, or spend
+  two failing calls each). Any other failed login is an outage: 408, 429 or
+  5xx, a timeout or a connection error, at idpurl, the credentials POST or
+  acr/token. Polling continues and logins for that username pause for
+  5 minutes after each, so recovery from an outage with an expired token can
+  take up to 5 minutes. The pause survives setup retries and reloads (not a
+  Home Assistant restart) and also holds the sign-in form, which then shows
+  "cannot connect".
+- **A hung request escaped as a bare `TimeoutError`.** A stalled "non-fatal"
+  `refreshDeviceStatus` call failed the whole poll. Timeouts and connection
+  errors in `_request` and in the login POST are now `TelusApiError`.
+- **A malformed token response wiped the working token.** `_store_token`
+  cleared the access token before validating the payload and raised
+  `AttributeError` on a non-dict. It now validates first, keeps the old
+  token on failure and raises `TelusAuthError`, so the login fallback runs.
+- **Options form: a cleared field came back.** Bridge URL, bridge token and
+  save folder were declared with `default=`; the frontend omits an emptied
+  optional field, so the old value was re-inserted. They use
+  `suggested_value` now and can be cleared. (Not verified in a running HA.)
+- **Options form accepted a save folder that every save then refused.** A
+  folder outside Home Assistant's media directories is rejected in the form
+  (`outside_media`), and the write probe no longer creates a directory at an
+  arbitrary path.
+- **`download_clip` and the clip view saved a clip that was still being
+  recorded**, and the truncated file was then kept as the finished clip.
+  Auto-save, the explicit-id path ("clip is still recording") and the
+  newest-clip pick all skip clips TELUS has not finished.
+- **Two ffmpeg processes could write the same `.part` after a reload, and a
+  cancelled download left ffmpeg running.** One module-level save lock; on a
+  timeout or a cancellation ffmpeg is killed and its `.part` file removed.
+- **A clip that always failed was retried every 5 minutes forever.** Auto-save
+  stops after 3 failed tries on a clip and tries it again after a 6 h pause
+  (so a fault shared by every clip, like a save folder that is not mounted,
+  does not lose them; manual download still retries at once). Hitting the
+  per-pass cap no longer skips the prune.
+- **A clip timestamp without a UTC offset raised `TypeError`** in the
+  auto-save pass and the newest-clip pick (aware vs naive comparison). Such a
+  timestamp is read as UTC.
+- **Media browser clip times used the process time zone**, not Home
+  Assistant's.
+- **A free-text clip id went unescaped into the TELUS API path.** An id that
+  is empty or contains `/`, `?`, `#` or a backslash is refused ("Bad clip
+  id").
+- **Rapid AI Detect/Notify toggles reverted each other.** Each toggle did a
+  read-modify-write on an array cached by the last poll. The switch platform
+  now runs one update at a time and a successful write updates the cache.
+- **AI Detect/Notify switches were never created if the first
+  video-event-settings GET failed.** They are added on whichever later poll
+  first returns the settings; the first failure per device logs at WARNING.
+- **A doorbell press during a cloud outage rang minutes later.** A new
+  `/chime` event whose own timestamp is more than 180 s old (six polls) no
+  longer fires `ring`; a WARNING records the press and its age. An event
+  without a timestamp, or with one that is not epoch milliseconds, rings as
+  before. (Whether `/chime` carries one, its unit and its usual delay were
+  not checked against the cloud: if that WARNING appears for a press that
+  just happened, the field is not the press time.)
+- **Live view failed when the TELUS call failed although the bridge session
+  was healthy.** `stream_source()` returns the last known bridge RTSP URL in
+  that case.
+- **The Spotlight / Night vision selects read `mode` but wrote `modes`.**
+  The state now is whichever of `modes` and `mode` holds one of the three
+  options. Which key the camera reports is
+  still unconfirmed; the write is unchanged.
+- `services.yaml` described `send_command` with a command format the working
+  entities do not use and said those entities "are not built yet".
+- The returnCode error and the idp-discovery error no longer carry a full
+  response body (first 200 characters, or the key list).
+
+### Changed (integration) — audit 2026-11-17
+- `hacs.json` and the README badge say Home Assistant **2025.8** or newer:
+  the options flow subclasses `OptionsFlowWithReload`, which Home Assistant
+  added in 2025.8. The declared 2024.1 offered an install that could not
+  load. Tested on 2026.11.0 only.
+- Options changes reload the entry through `OptionsFlowWithReload` instead of
+  an update listener. With the listener a successful reauth reloaded the
+  entry twice, and Home Assistant 2026.12 stops accepting that pairing.
+- The camera does not advertise live streaming when no bridge is configured.
+- `binary_sensor.<camera>_bridge_stream`: the `reason` for a camera the bridge
+  holds no session for reads "no session on the bridge" (it said "camera not
+  opened yet", which is no longer what decides it).
+- `binary_sensor.<camera>_bridge_stream`: `bridge_watchdog_age_s`,
+  `secs_since_frame` and `last_au_age_s` are not recorded, so the recorder
+  no longer stores a new attribute set every 30 s.
+- `manifest.json` no longer lists `aiohttp` as a requirement (Home Assistant
+  pins it), and nothing imports the undeclared `async_timeout` any more:
+  `api.py`, `config_flow.py`, `camera.py` and `bridge_health.py` use
+  `asyncio.timeout`.
+- One `is_camera()` rule in `entity.py` replaces five copies of the
+  camera/doorbell test.
+- Tests in `tests/` (unittest; they need aiohttp, no Home Assistant; README
+  "Verifying the bridge" has the command). `test_api.py` covers the 401/403
+  refresh-and-retry path, the login status split with its latch and
+  cooldown, the timeout mapping and `_store_token`; `test_entities.py` covers
+  the keep-open decision, the ring age limit, the auto-light select's key and
+  the clip retry pause.
+
+### Removed (integration) — audit 2026-11-17
+- **The light and lock platforms and the generic plug switch.** They were
+  scaffolding for devices nobody had a payload from, built on a guessed
+  `capabilities` shape: the light advertised colour modes it could not set
+  and the lock sent `unlock` to anything exposing a door-state capability.
+  Gone with them: `light.py`, `lock.py`, `TelusSwitch`, the capability
+  helpers in `entity.py` and the last `CAP_*` constants. The siren, HDR and
+  AI Detect/Notify switches are untouched (same classes, same unique ids).
+  Checked before deleting: this household's entity registry holds no light
+  or lock entity of the integration and no `_switch` / `_light` / `_lock`
+  unique id. On another account that did get such an entity, it is gone.
+- Unused API client methods (`async_get_device`, `async_set_homestate`,
+  `async_delete_live_session`), the never-read `last_devices_raw`, and the
+  unused constants in `const.py`; the endpoints nothing calls are kept there
+  as a comment block.
+- `tools/login_test.py`. It read `profileId` from the wrong level of the
+  profile response and so reported success without fetching devices, printed
+  parts of the session cookies and the access token, and posted a mistyped
+  password up to eight times. Its purpose (confirming the API key and auth
+  domain) is finished; `tools/fetch_clips.py` has a working login for a
+  standalone check.
+- The root `brand/` folder and `custom_components/telus_smarthome_plus/icon.png`
+  / `icon@2x.png`: byte-identical copies of the files in the component's
+  `brand/` folder, which is the only one Home Assistant serves.
+
+### Fixed (gst_bridge) — audit 2026-11-17
+- **Give-up never triggered when the fault was downstream of the video
+  pad.** A session counted as healthy as soon as the pad linked, and that
+  reset the reconnect counter, so with MediaMTX down or ffmpeg failing its
+  probe the bridge redialled the camera about every 11 s without end. Only a
+  session that stayed healthy for longer than `STARTUP_GRACE_SEC` clears the
+  counter now. Consequence: a MediaMTX or publish-side outage of more than
+  about 45 s ends in give-up, and recovery then needs a `/start` that arrives
+  after `RESTART_BACKOFF_SEC`. The integration sends one every 150 s in that
+  state, so the stream can stay dark for up to about 3 minutes after the
+  fault is gone.
+- **The give-up backoff was skipped when the gave-up session's thread had
+  exited**, and a `/start` that replaced a stale session reset the counter to
+  0. The backoff applies either way and the replacement inherits the count.
+- **Two overlapping `/start` calls for one device left an orphan session**
+  that nothing ever stopped. After stopping the old session `/start` checks
+  again and reuses a session a concurrent call already spawned.
+- **A recovered stream stayed silent until the next reconnect.** After two
+  failed reconnects the bridge stopped asking the camera for audio; the
+  reason for that (a missing audio pad stalling the muxer) went away with
+  the silence mixer. The fallback is deleted: every session requests audio
+  when `ENABLE_AUDIO` is on.
+- **After an outage of 2 to 8 s the clock ran up to 2 s ahead of arrival**
+  (slow motion, then 1 ms steps): the resync kept the outage inside the rate
+  window. The resync now clears the window. The backlog-after-stall case
+  (up to about 1.3 s behind) is unchanged.
+- **A black-holed network made `/health` report a wedged session.**
+  `GetIceServerConfig` ran with boto3's default timeouts and retries; it now
+  gives up after two attempts of 5 s and falls back to STUN only, as the
+  existing error path already did.
+- **`/start` accepted any `region` and answered 500 for a non-string
+  endpoint.** The region must match `[a-z0-9-]{1,32}`; both cases are a 400.
+- **ffmpeg's pipe fd number could be reused while `fdsink` still wrote to
+  it** (about a 20 ms window per session stop; the bytes would have gone
+  into whatever socket got the number). `/dev/null` is put on the number
+  until the pipeline is down.
+- A watchdog error logs its traceback. The give-up log line says the stream
+  waits for the integration's next `/start`, not for someone to open the
+  camera.
+- Tests: the watchdog and `/start` state machine (give-up, backoff, overlap,
+  proven-session reset) is covered; the kill tests assert the child is
+  really gone; the start-gate test checks the frame-gap parser on real
+  x264 output.
+
+### Changed (gst_bridge) — audit 2026-11-17
+- The tracked compose file turns off MediaMTX's RTMP, HLS, WebRTC and SRT
+  listeners. They default to on, on every interface, with anonymous read and
+  publish, so a deployment without a local override exposed the doorbell
+  over HLS and accepted an RTMP publish onto its path. RTSP port and path
+  are unchanged.
+- `/health` `healthy` is false as soon as the session thread has exited (it
+  stayed true for up to 8 s). New key `gap_gate_armed`: false when the gate
+  is off or could not read the SPS, which `frame_gaps: 0` alone could not
+  tell from a clean stream.
+- `WEBRTC_NACK`, `ENABLE_AUDIO` and `H264_GAP_GATE` are parsed by one rule:
+  `0`, `false`, `no`, `off` (any case, spaces ignored) and an empty value
+  mean off.
+- README: the tuning table, the `/health` keys, the endpoint list and the
+  test command were compared with the code in both directions; the
+  troubleshooting step that pointed at a dump file removed in 0.13.0 and the
+  "~10 minute session cap" text are gone.
+
+### Removed (gst_bridge) — audit 2026-11-17
+- `AUDIO_FALLBACK_AFTER` and `PAD_SETTLE_MS` are no longer read (setting
+  them is harmless). `/health` still has `audio_fallback` because the
+  integration reads it; it is always false.
+- The nicesrc half of the arrival histograms (`arrival_hist` keeps `jb_in`)
+  and the log lines "audio pad did not arrive within N ms", "no video pad
+  within N ms of the first pad" and "diagnostics probe on nicesrc";
+  `audio_source` in `/health` carries the first fact and the watchdog's
+  "never started (Ns)" line the second.
+- Dead state (`ffmpeg_exited`, the live config's `session_id`, the unused
+  `audio` argument of the ffmpeg command builder) and comments that described
+  the appsink, Matroska and 10-minute-cap designs.
+
+### Fixed (tools) — audit 2026-11-17
+- `tools/fetch_clips.py` exited 0 after `0/N downloaded` and skipped a clip
+  TELUS reports as unavailable (returnCode 7512, empty `streamingUrl`)
+  without a word. It now says so and exits 1 unless every requested clip was
+  saved; ffmpeg gets the same `-protocol_whitelist` as the integration, and
+  the signed stream URL is no longer echoed when ffmpeg fails.
+
+### Fixed (gst_bridge) — presentation clock and start gate, 2026-11-17
 - **Recordings played in slow motion, then fast-forward, around every Wi-Fi
   stall.** Review of Frigate doorbell segments (2026-11-17): frame spacing
   inside a clip swung between 94 ms and 27 ms while the camera was capturing
@@ -46,6 +276,10 @@ breaking changes between minor versions until the API surface stabilizes.
   drops video from the first jump until the next IDR and asks the camera for
   a keyframe at once (`frame_gaps`, `gap_frames_dropped` in `/health`;
   `H264_GAP_GATE=0` turns it off). Anything it cannot parse passes untouched.
+
+## [0.14.0] — 2026-11-12
+
+### Fixed (gst_bridge)
 - **A camera that never answers was dialled every 27 s, forever.** Regression
   from the credential-refresh change: the `/start` reuse path reset the
   reconnect counter on every Home Assistant call, so the watchdog's "give up
@@ -214,6 +448,8 @@ breaking changes between minor versions until the API surface stabilizes.
   `-fflags +nobuffer` makes ffmpeg's Matroska demuxer drop a third of the
   frames, and `Gst.Iterator` is not Python-iterable in PyGObject 3.42.
 
+## [0.13.0] — 2026-11-12
+
 ### Added
 - `binary_sensor.<camera>_bridge_stream` (connectivity, diagnostic): ON while the
   camera bridge is reachable and this camera's live session has video flowing.
@@ -364,7 +600,7 @@ breaking changes between minor versions until the API surface stabilizes.
   `SIGUSR1` now dumps every thread's stack (`faulthandler`) so a future hang
   can be located from `docker logs`.
 
-## [0.12.1]
+## [0.12.1] — 2026-11-01
 
 ### Fixed
 - `camera_proxy` for a camera whose API device carries no `thumbnailUrl` answered
@@ -375,6 +611,15 @@ breaking changes between minor versions until the API surface stabilizes.
 - The raw device-list dump (`telus_smarthome_plus_dump.json`) is written once,
   like the live-stream dump, instead of being rewritten with a WARNING on every
   start.
+
+## [0.8.0] to [0.12.0] — 2026-10-28
+
+No notes were written for these versions. What is known: the tags `v0.8.0`,
+`v0.10.0` and `v0.12.0` exist, all dated 2026-10-28, and the git history of
+those days adds the doorbell press event (from `/chime`), the AI
+recording/notification toggles (video-event-settings), the siren/HDR switches,
+the spotlight/night-vision selects and the `send_command` service. See
+`git log v0.12.0` for the rest.
 
 ## [0.7.1] — 2026-10-24
 
@@ -469,7 +714,8 @@ breaking changes between minor versions until the API surface stabilizes.
   few seconds, with a watchdog and a `/health` endpoint reporting per-session
   state. No more manual reloads to recover video.
 - `hacs.json` — installable as a HACS custom repository.
-- Project branding — logo and app icon in [`brand/`](brand/).
+- Project branding — logo and app icon in `brand/` (since 0.4.1 in
+  `custom_components/telus_smarthome_plus/brand/`).
 
 ### Fixed
 - **Token refresh on 403.** TELUS returns `403 "explicit deny"` (not `401`)

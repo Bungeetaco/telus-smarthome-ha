@@ -242,12 +242,20 @@ def clip_hls_url(s, access, hid, clip_id) -> str | None:
     if m:
         return m.group(0)
     m = re.search(r'https?://[^\s"\']+', blob)
-    return m.group(0) if m else None
+    if m:
+        return m.group(0)
+    # e.g. returnCode 7512 with an empty body.streamingUrl
+    code = data.get("returnCode") if isinstance(data, dict) else None
+    print(f"  ! clip not available (returnCode {code})")
+    return None
 
 
 def download(url: str, out_path: str) -> bool:
     print(f"  downloading -> {out_path}")
+    # Same whitelist as the integration (clips.py): a hostile playlist must
+    # not be able to reference local files.
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
+           "-protocol_whitelist", "http,https,tcp,tls,crypto",
            "-i", url, "-c", "copy", "-bsf:a", "aac_adtstoasc", out_path]
     try:
         subprocess.run(cmd, check=True)
@@ -255,7 +263,8 @@ def download(url: str, out_path: str) -> bool:
     except FileNotFoundError:
         print("  ! ffmpeg not found on PATH — install it to download.")
     except subprocess.CalledProcessError as e:
-        print(f"  ! ffmpeg failed ({e.returncode}). Try: ffmpeg -i '{url}' -c copy out.mp4")
+        # the URL is signed (a short-lived credential): not echoed
+        print(f"  ! ffmpeg failed ({e.returncode}).")
     return False
 
 
@@ -326,7 +335,7 @@ def main() -> int:
         if url and download(url, os.path.join(args.out, name)):
             ok += 1
     print(f"\nDone. {ok}/{len(targets)} downloaded into {args.out}/")
-    return 0
+    return 0 if ok == len(targets) else 1
 
 
 if __name__ == "__main__":

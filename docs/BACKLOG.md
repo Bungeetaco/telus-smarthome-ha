@@ -1,12 +1,13 @@
-# Backlog — findings not yet applied
+# Backlog — review and audit findings with their status
 
-**Status 2026-11-12 (evening): every row below is DONE or OBSOLETE.** New findings go here as new rows.
+**Status 2026-11-18: no row is OPEN.** Every row is DONE, DECLINED or OBSOLETE; the rows of the "2026-11-17 audit" section at the end that still carry an unverified point say exactly what would confirm it (a cloud payload or a click in a running Home Assistant). New findings go here as new rows.
 
 Source: four independent reviews (correctness, security, operability, media
 pipeline) of `gst_bridge/` and the bridge-facing parts of the integration on
 2026-11-12, after commit c383a8c. Everything verified-and-cheap went into the
-same-day follow-up commit; this file records what was deliberately left for a
-decision, with the evidence, so "not implemented" never reads as "not wanted".
+same-day follow-up commit; this file recorded what was deliberately left for a
+decision, with the evidence, so "not implemented" never read as "not wanted".
+The 2026-11-17 audit of the whole repository added the last section.
 
 Severity is against the real deployment: HA, go2rtc, Frigate and the bridge on
 one host (10.13.38.2) that sits on the IoT VLAN.
@@ -25,7 +26,7 @@ one host (10.13.38.2) that sits on the IoT VLAN.
 
 | # | Item | Evidence | Options | Effort |
 |---|------|----------|---------|--------|
-| B1 | **DONE 2026-11-12** (option (a), muxer in-graph: matroskamux first, replaced by mpegtsmux the same day because Matroska cannot take a mid-session SPS change — see CHANGELOG "MPEG-TS instead of Matroska" for the four live-only traps: buffer lists vs the heartbeat probe, PID-named pads, SPS/PPS before the first IDR, audio-before-video in the probe window; Opus kept encoded into the mux, ffmpeg `-f matroska`; plus arrival-time RTP re-stamping and a per-track smoothing clock because the camera's RTP clock is frame-count based and its Wi-Fi delivery is bursty; measured 19.3 PTS-s = 19.5 wall-s, spacing 20-50 ms, 0 ffmpeg warnings). ~~Video timestamps are fabricated at a fixed 19 fps.~~ A raw Annex-B pipe carries no PTS; ffmpeg 5.1 stamps every frame from the SPS VUI (`time_scale=38000, num_units_in_tick=1000`) and the `-framerate 30` flag is overridden. The camera really delivers 14–30 fps, so recordings run fast or slow against their (wall-paced) audio, Frigate's 10 s segments hold 10·real_fps/19 s of playback, and ffmpeg's interleaver held one stream back by up to 10 s (now bounded to 1 s by `-max_interleave_delta`). | `ffprobe -show_packets` on the published RTSP: 150 of 151 PTS deltas = 0.052622 s while the arrival rate measured 22.9 fps. `-use_wallclock_as_timestamps 1` was tried 2026-11-12 and rejected: with the 1 MiB pipe ffmpeg drains bursts and stamps a whole burst identically (storm of "Non-monotonous DTS"). | **(a)** Mux in GStreamer and carry the jitterbuffer PTS: `matroskamux streamable=true ! queue leaky=downstream ! fdsink` into ffmpeg `-f matroska`, audio as raw PCM or `opusparse` into the same mux (removes the second pipe and the Python audio writer; startup needs the audio pad before the header, or an `audiotestsrc wave=silence ! audiomixer` guarantee). **(b)** Drop ffmpeg: `apt-get install gstreamer1.0-rtsp` and publish with `rtspclientsink` (Opus end-to-end, or `voaacenc` for AAC); removes the child process and the kill/EOF machinery. **(c)** Spike: HA's go2rtc 1.9.x has `webrtc:` source `#format=kinesis` (used for Ring); the bridge would shrink to a URL signer. Add a timestamp-contract test first (see tests/). | M / M-L / L |
+| B1 | **DONE 2026-11-12** (option (a), muxer in-graph: matroskamux first, replaced by mpegtsmux the same day because Matroska cannot take a mid-session SPS change — see CHANGELOG "MPEG-TS instead of Matroska" for the four live-only traps: buffer lists vs the heartbeat probe, PID-named pads, SPS/PPS before the first IDR, audio-before-video in the probe window; audio decoded/mixed and re-encoded into the mux (see B3), ffmpeg `-f mpegts`; plus arrival-time RTP re-stamping and a per-track smoothing clock because the camera's RTP clock is frame-count based and its Wi-Fi delivery is bursty; measured 19.3 PTS-s = 19.5 wall-s, spacing 20-50 ms, 0 ffmpeg warnings). ~~Video timestamps are fabricated at a fixed 19 fps.~~ A raw Annex-B pipe carries no PTS; ffmpeg 5.1 stamps every frame from the SPS VUI (`time_scale=38000, num_units_in_tick=1000`) and the `-framerate 30` flag is overridden. The camera really delivers 14–30 fps, so recordings run fast or slow against their (wall-paced) audio, Frigate's 10 s segments hold 10·real_fps/19 s of playback, and ffmpeg's interleaver held one stream back by up to 10 s (now bounded to 1 s by `-max_interleave_delta`). | `ffprobe -show_packets` on the published RTSP: 150 of 151 PTS deltas = 0.052622 s while the arrival rate measured 22.9 fps. `-use_wallclock_as_timestamps 1` was tried 2026-11-12 and rejected: with the 1 MiB pipe ffmpeg drains bursts and stamps a whole burst identically (storm of "Non-monotonous DTS"). | **(a)** Mux in GStreamer and carry the jitterbuffer PTS: `matroskamux streamable=true ! queue leaky=downstream ! fdsink` into ffmpeg `-f matroska`, audio as raw PCM or `opusparse` into the same mux (removes the second pipe and the Python audio writer; startup needs the audio pad before the header, or an `audiotestsrc wave=silence ! audiomixer` guarantee). **(b)** Drop ffmpeg: `apt-get install gstreamer1.0-rtsp` and publish with `rtspclientsink` (Opus end-to-end, or `voaacenc` for AAC); removes the child process and the kill/EOF machinery. **(c)** Spike: HA's go2rtc 1.9.x has `webrtc:` source `#format=kinesis` (used for Ring); the bridge would shrink to a URL signer. Add a timestamp-contract test first (see tests/). | M / M-L / L |
 | B2 | **OBSOLETE 2026-11-12** (fdsink + per-track leaky queues in C replaced the Python write path). ~~Dedicated writer thread with a GOP-aware bounded deque~~ instead of writing on the depayloader's streaming thread. Only worth it if B1(a)/(b) are not done; with them the `queue leaky=downstream` does it in C. | `_on_sample` runs on the GStreamer streaming thread; a stall of `PIPE_WRITE_TIMEOUT_SEC` back-pressures the jitterbuffer. Mitigated 2026-11-12 (1 MiB pipe, 0.5 s bound, IDR wait after a drop). | — | M |
 | B3 | **DONE 2026-11-12** (audio decoded into a live `audiomixer` with a silence source and re-encoded, so the audio pad never pauses; `force-live` does not exist in GStreamer 1.22 and `latency`/`min-upstream-latency` were tested and do not help; a video pause still stalls both, which is the stale-watchdog case anyway). ~~mpegtsmux~~ (GstAggregator, no `get_next_time`) waits for *every* pad before it emits anything: when the camera pauses one track (video pauses of 4-7 s during Wi-Fi bursts were seen on 2026-11-12 with audio still flowing) the other track stalls with it, and past 8 s the stale watchdog restarts the session. Harmless so far, but a sustained one-track pause means a reconnect instead of a one-track stream. Options: `aggregator::force-live` + a basetsmux timeout (needs a GStreamer with `get_next_time` for basetsmux), or two pipes into ffmpeg (video TS + audio TS, `-copyts`) so ffmpeg's interleaver handles the gap. `/health.last_au_age_s` shows which track starved. | per-track ages in `/health`; `stale (no frames …)` while one `last_au_age_s` stays small |
 | B4 | **DONE 2026-11-12** (host container watchdog in `ha-vm-maintenance`: 0 fps for `FRIGATE_CAPTURE_DEAD_MIN` 5 min + source answers ffprobe → `docker restart frigate`, cooldown 30 min, urgent push). ~~Frigate~~'s doorbell capture process can die for good after a bridge session rotation (seen twice on 2026-11-12: `capture_pid` alive, `camera_fps 0`, `ffmpeg_cpu 0`, only `docker compose restart frigate` revives it). A small HA automation/watchdog could restart Frigate when `camera_fps` is 0 for > 5 min while `binary_sensor.…_bridge_stream` is on. Rotations are rarer now (MPEG-TS survives SPS changes), which is the real fix; this is the safety net. | Frigate `/api/stats` doorbell `camera_fps` |
@@ -38,7 +39,7 @@ one host (10.13.38.2) that sits on the IoT VLAN.
 | C2 | **DONE 2026-11-12** (0.13.0). `camera.py` ignored `started=false` in the `/start` response and its error lines carry no device id or bridge URL. | Warn when `started` is false (`reused` too); prefix the three error logs with device_id and bridge_url; document the 45 s HA timeout vs the bridge's 12 s wait. | S |
 | C3 | **DONE 2026-11-12** (flows probe `/health`; README "Deploying next to Home Assistant" covers the override, loopback and moving off 8554). Bridge URL was never validated in the config flow; `LAN_IP` unset is the #1 support issue (CHANGELOG 0.7.1) and the compose override's semantics are undocumented. | `GET {bridge_url}/health` in both flows with a clear error string; README paragraph on `docker-compose.override.yml` (auto-merged, gitignored, `docker compose config` shows the result) and on moving MediaMTX off 8554. (Bridge-side startup warning for a loopback `RTSP_READ_BASE` added 2026-11-12.) | S |
 | C4 | **DONE 2026-11-12** (always one audio track: the mixer's silence source stands in whenever the camera sends none; `audio_source` in `/health` and HA says which). ~~Audio fallback~~ (video-only after `AUDIO_FALLBACK_AFTER` failed reconnects, or after `PAD_SETTLE_MS` without an audio pad) changes MediaMTX's track count under running readers, so go2rtc/Frigate must reconnect and recordings silently lose sound. | Log it at WARNING (done) and surface `audio_fallback` in HA (C1); consider keeping a silent AAC track in video-only mode so the track count never changes. | S/M |
-| C5 | **DONE 2026-11-12** ("Verifying the bridge" section, tuning table complete incl. the new knobs, ARCHITECTURE.md pipeline and audio text rewritten). ~~README still lacks~~ a "Verifying the bridge" section: a healthy `/health` body annotated, the three failure signatures (`secs_since_frame` > 8, `gave_up`, `wedged_sessions` > 0 / `ffmpeg_children` > sessions, MediaMTX "no one is publishing"), the `answer rtcp-fb … nack, nack pli` line, the `SIGUSR1` stack dump, and "Docker marks unhealthy but never restarts; pair with a watchdog". Tuning table should list `ENABLE_AUDIO, AUDIO_GAIN_DB, AUDIO_FALLBACK_AFTER, WATCHDOG_INTERVAL_SEC, RTSP_PUBLISH_BASE, RTSP_READ_BASE, BRIDGE_PORT, BRIDGE_HOST, MAX_SESSIONS`. `docs/ARCHITECTURE.md:100` still says audio is not muxed. | Docs only. | S |
+| C5 | **DONE 2026-11-12** ("Verifying the bridge" section, tuning table complete incl. the new knobs as of that day; brought up to date again by the 2026-11-17 audit, ARCHITECTURE.md pipeline and audio text rewritten). ~~README still lacks~~ a "Verifying the bridge" section: a healthy `/health` body annotated, the three failure signatures (`secs_since_frame` > 8, `gave_up`, `wedged_sessions` > 0 / `ffmpeg_children` > sessions, MediaMTX "no one is publishing"), the `answer rtcp-fb … nack, nack pli` line, the `SIGUSR1` stack dump, and "Docker marks unhealthy but never restarts; pair with a watchdog". Tuning table should list `ENABLE_AUDIO, AUDIO_GAIN_DB, AUDIO_FALLBACK_AFTER, WATCHDOG_INTERVAL_SEC, RTSP_PUBLISH_BASE, RTSP_READ_BASE, BRIDGE_PORT, BRIDGE_HOST, MAX_SESSIONS`. `docs/ARCHITECTURE.md:100` still says audio is not muxed. | Docs only. | S |
 
 ## D. Image / build
 
@@ -85,9 +86,9 @@ one host (10.13.38.2) that sits on the IoT VLAN.
   mode cannot cope with the clock-rate error (re-syncs every ~3 s).
 - The Opus RTP clock is sample-accurate; it is still smoothed the same way so
   both tracks share one timebase.
-- Residual: after a camera-side stall of ~1 s the smoothing clock catches up
-  over ~8 frames at ~110 ms spacing (brief slow motion). Acceptable; a faster
-  gain would re-introduce burst jitter.
+- The "brief slow motion after a ~1 s stall" residual noted here on
+  2026-11-12 was superseded on 2026-11-17 by the steady presentation clock, see
+  CHANGELOG.
 
 ## Incident 2026-11-12 08:04Z: doorbell offline (camera side)
 
@@ -105,3 +106,100 @@ one host (10.13.38.2) that sits on the IoT VLAN.
   it repeats: check the access point it joins, channel/interference, doorbell
   firmware. Recovery after the camera returns takes up to RESTART_BACKOFF_SEC
   (120 s) because the bridge had given up.
+
+## 2026-11-17 audit
+
+Source: a whole-repo audit on 2026-11-17 (integration, `gst_bridge/`, tools,
+docs). F-rows were verified against the code before being listed; K-rows came
+from a critic pass and were verified by whoever implemented them (K, not C:
+C1 to C5 are section C above). Paths
+without a directory are under `custom_components/telus_smarthome_plus/`. What changed
+and why is in CHANGELOG "[0.15.0]"; the fixes that came out of the review of
+that work are folded into the rows. DECLINED = judged not worth doing at
+this load (one household, 1-2 cameras), with the reason; it does not mean
+unwanted.
+
+| # | Item | Status |
+|---|------|--------|
+| F1 | Nothing re-opened the bridge session after give-up or a bridge restart | DONE (`camera.py`: re-posts `/start` from the bridge-health poll for every enabled camera that TELUS reports online and that has no healthy bridge session, opened through HA or not; at most one per 300 s, one per 150 s once the bridge reports `gave_up`, and a `/start` refused at connect does not count; `tests/test_entities.py`) |
+| F2 | One failed re-login stopped polling forever | DONE (`api.py`: a 4xx on the login POST except 408/429 is a rejection, latched so nothing further is sent to TELUS until reauth or reload; any other failed login step (408/429/5xx, timeout, connection error) is an outage with a 5 min login cooldown per username that outlives the client, so setup retries do not shorten it. `config_flow.py`: reauth step; `tests/test_api.py`) |
+| F3 | Request timeouts escaped as bare `TimeoutError` | DONE (`api.py`) |
+| F4 | No test for the refresh-and-retry path | DONE (`tests/test_api.py`, 11 tests; needs aiohttp, run it in the bridge's test image as README "Verifying the bridge" shows) |
+| F5 | Clip still being recorded was saved truncated | DONE (`clips.py`) |
+| F6 | Options flow accepted a save folder that every save refused | DONE (`config_flow.py`, string `outside_media`) |
+| F7 | `ConfigEntryAuthFailed` raised with no reauth step | DONE (`config_flow.py`, `strings.json`, `translations/en.json`; options reload through `OptionsFlowWithReload`, so reauth reloads the entry once). Not run end to end: needs a rejected password in a running HA |
+| F8 | Media browser clip times in the process time zone | DONE (`media_source.py`) |
+| F9 | Rapid video-event toggles reverted each other | DONE (`switch.py`) |
+| F10 | Reconnect counter reset by the pad-link healthy window | DONE (`gst_bridge/telus_gst_bridge.py`: `is_proven()`). Side effect accepted by the finding: a MediaMTX or publish-side outage past about 45 s ends in give-up; the integration then posts `/start` every 150 s, so the stream can stay dark up to about 3 minutes after the fault is gone |
+| F11 | Overlapping `/start` calls left an orphan session | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F12 | Video-only fallback left a recovered stream silent | DONE (`gst_bridge/telus_gst_bridge.py`: fallback deleted) |
+| F13 | `_Pll` ran ahead of arrival after a 2-8 s outage | DONE (`gst_bridge/telus_gst_bridge.py`: resync clears the rate window). The backlog-after-stall case (up to ~1.3 s behind) is unchanged, as the finding states |
+| F14 | Audio fallback outlived its reason; README default wrong | DONE (same change as F12; README row deleted) |
+| F15 | Watchdog and `/start` state machine had no test | DONE (`gst_bridge/tests/test_bridge.py`, `_watchdog_tick()` extracted) |
+| F16 | Timestamped override backup not ignored by git | DONE (`.gitignore`: `gst_bridge/docker-compose.override.yml*`). The stale backup file itself sits in the main checkout and was not deleted |
+| F17 | README tuning table disagreed with the code | DONE (`README.md`) |
+| F18 | README default for `AUDIO_FALLBACK_AFTER` wrong | DONE (`README.md`: row removed with the knob, F12) |
+| F19 | README pointed at a clips dump file no longer written | DONE (`README.md`; `last_devices_raw` removed in `api.py`) |
+| F20 | README still described a ~10 min session cap | DONE (`README.md`; comment in `gst_bridge/telus_gst_bridge.py`) |
+| F21 | Env vars, an endpoint and `/health` keys undocumented | DONE (`README.md`) |
+| F22 | `STOP_TIMEOUT_SEC` documented default never effective | DONE (`README.md`: floor stated) |
+| F23 | README troubleshooting pointed at the removed dump file | DONE (`README.md`) |
+| F24 | Same troubleshooting step as F19/F23 | DONE (`README.md`) |
+| F25 | README test command ran the module baked into the image | DONE (`README.md` and the docstring of `gst_bridge/tests/test_bridge.py`: both mount the working-tree module) |
+| F26 | Version badge and changelog sections out of step with the manifest | DONE (`README.md`: hard-coded version badge removed; `CHANGELOG.md`: sections 0.13.0 and 0.14.0, a note for 0.8.0-0.12.0) |
+| F27 | README bridge reference behind the code (clock, knobs, endpoint) | DONE (`README.md`) |
+| F28 | Six icon files were unreferenced byte-identical copies | DONE (root `brand/` and the component-root `icon.png` / `icon@2x.png` deleted) |
+| F29 | No lock or cooldown on token refresh | DECLINED (no wrong result at this load; concurrent refreshes self-heal) |
+| F30 | `_store_token` wiped the token before validating | DONE (`api.py`) |
+| F31 | Two errors embedded the full response body | DONE (`api.py`) |
+| F32 | Dead API surface (unused methods, never-read attribute) | DONE (`api.py`, `const.py`) |
+| F33 | Client and `const.py` carried code for endpoints nothing calls | DONE (`api.py`, `const.py`; the unused endpoints are kept as a comment block in `const.py`) |
+| F34 | `bridge_stream` attributes rewritten by the recorder every 30 s | DONE (`binary_sensor.py`: three attributes unrecorded; the per-poll state rows remain, as the finding says) |
+| F35 | Live view failed on a TELUS error with a healthy bridge session | DONE (`camera.py`) |
+| F36 | Camera advertised STREAM without a bridge; stale docstring | DONE (`camera.py`) |
+| F37 | Two ffmpeg writers on one `.part`; cancelled download left ffmpeg running | DONE (`clips.py`: one module-level lock; ffmpeg killed and its `.part` removed on timeout or cancellation) |
+| F38 | Always-failing clip retried every 5 min forever | DONE (`clips.py`: 3 tries, then a 6 h pause, then 3 more; `tests/test_entities.py`) |
+| F39 | 26 unused constants in `const.py` | DONE (`const.py`, `api.py`) |
+| F40 | Settings GET failure on the first poll hid the AI toggles | DONE (`coordinator.py` WARNING, `switch.py` listener) |
+| F41 | Device-command failures surface as raw exceptions | DECLINED (the error still reaches the user; only its wording differs) |
+| F42 | Doorbell ring had no freshness check | DONE (`event.py`: a press older than 180 s is not fired; `tests/test_entities.py`). Unconfirmed: that `/chime` carries `timestamp` in epoch ms. Needs one captured `/chime` payload from the cloud; without the field, or with a value below 1e12 (epoch seconds), the check does nothing and rings fire as before. A millisecond timestamp that does not move with the press (a last-update time, say) would suppress every ring: after deploy, a WARNING "not fired as a ring" for a press that just happened means exactly that |
+| F43 | Speculative light/lock/plug platforms | DONE (`light.py`, `lock.py`, `TelusSwitch`, the capability helpers in `entity.py` and the `CAP_*` constants deleted; `Platform.LIGHT` / `Platform.LOCK` dropped). Precondition checked in the live entity registry on 2026-11-18: 26 entities (14 switch, 4 sensor, 4 binary_sensor, 2 select, 1 camera, 1 event), no light or lock, no unique id ending in `_switch`, `_light` or `_lock` |
+| F44 | `async_timeout` imported but not declared; `aiohttp` declared needlessly | DONE (`manifest.json` requirements emptied; `api.py`, `config_flow.py`, `camera.py` and `bridge_health.py` use `asyncio.timeout`) |
+| F45 | Offset-less clip timestamp raised `TypeError` | DONE (`media_source.py`) |
+| F46 | Clip id unescaped into the TELUS API path | DONE (`media_source.py`: guard at the only free-text caller) |
+| F47 | Dead leftovers in `media_source.py`; second device filter in `clips.py` | DONE (`media_source.py`, `clips.py`) |
+| F48 | AI Detect/Notify switches never created after a failed first GET | DONE (`switch.py`) |
+| F49 | ARCHITECTURE 'Known limits' stale | DONE (`docs/ARCHITECTURE.md`; the on-demand item stays, it is a real limit) |
+| F50 | ARCHITECTURE and README contradicted the code and each other | DONE (`docs/ARCHITECTURE.md`, `README.md`) |
+| F51 | ARCHITECTURE and BACKLOG pointed at replaced designs | DONE (`docs/ARCHITECTURE.md`, this file: B1 note, clock residual) |
+| F52 | Tracked compose left MediaMTX's unused listeners open | DONE (`gst_bridge/docker-compose.yml`: RTMP/HLS/WebRTC/SRT off) |
+| F53 | Healthcheck hard-codes 127.0.0.1:8787 | DECLINED (only breaks for binds nobody runs or is told to run) |
+| F54 | Give-up backoff skipped when the thread had exited | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F55 | `get_ice_servers` used boto3 default timeouts | DONE (`gst_bridge/telus_gst_bridge.py`: 5 s, 2 attempts) |
+| F56 | Live-config region not validated; non-string endpoint gave 500 | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F57 | Boolean env flags parsed by two rules | DONE (`gst_bridge/telus_gst_bridge.py`: `_env_flag`) |
+| F58 | Watchdog error handler logged no traceback | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F59 | Dead state on the session | DONE (`gst_bridge/telus_gst_bridge.py`; `read_url` left, as the finding advises) |
+| F60 | `PAD_SETTLE_MS` timer existed only for a log line | DONE (`gst_bridge/telus_gst_bridge.py`: deleted) |
+| F61 | Arrival table entry poisons the same sequence number one wrap later | DECLINED (`_Pll` already absorbs a stale arrival; not reproduced) |
+| F62 | `/health` could not tell an armed gap gate from an unparsed SPS | DONE (`gst_bridge/telus_gst_bridge.py`: `gap_gate_armed`) |
+| F63 | Comments described pipelines that no longer exist | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F64 | `H264_GAP_GATE` re-implemented `_env_flag` | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F65 | Comments and README still described Matroska | DONE (`gst_bridge/telus_gst_bridge.py`, `README.md`) |
+| F66 | Bridge comments described removed designs | DONE (`gst_bridge/telus_gst_bridge.py`) |
+| F67 | Finished arrival-histogram investigation still on the hot path | DONE (`gst_bridge/telus_gst_bridge.py`: nicesrc half removed, `jb_in` kept) |
+| F68 | `_Pll` tunables split between arguments and class constants | DECLINED (no wrong result; reader convenience only) |
+| F69 | Test docstring said to run in the runtime image | DONE (`gst_bridge/tests/test_bridge.py`) |
+| F70 | Kill tests passed even if the child survived | DONE (`gst_bridge/tests/test_bridge.py`) |
+| F71 | Start-gate test never exercised the IDR check | DONE (`gst_bridge/tests/test_bridge.py`: two asserts; the caps change turned out cosmetic) |
+| F72 | Declared minimum HA version lower than what the code imports | DONE (`hacs.json`, README badge: 2025.8, the release that added `OptionsFlowWithReload`, which `config_flow.py` imports; tested on 2026.11.0 only) |
+| F73 | `fetch_clips.py` drifted from the integration's clip logic | DONE (`tools/fetch_clips.py`: exit code, 'not available' message, protocol whitelist; the `latest` pick is left, no wrong-order case is known) |
+| F74 | `login_test.py` wrong profile level, false SUCCESS, printed secrets | DONE (`tools/login_test.py` deleted, as the finding proposes) |
+| K1 | Options flow could not clear bridge URL, token or save folder | DONE (`config_flow.py`: `suggested_value`). Not verified: needs someone to clear a field in the options form of a running HA |
+| K2 | Auto-light select read `mode` but wrote `modes` | DONE (`select.py`: takes whichever of `modes` and `mode` holds an option; `tests/test_entities.py`). Unconfirmed which key the camera reports: needs one device-list payload with `/spotlight` or `/ir_sensor` after a change |
+| K3 | Still image depends on a go2rtc at 127.0.0.1:1984 | DECLINED (this deployment has that stream; the proposed ffmpeg-per-poster replacement costs a cloud call per image). Docstrings corrected in `camera.py` |
+| K4 | Login POST treated every non-2xx as bad credentials | DONE (`api.py`: 4xx except 408/429 = rejection, 408/429/5xx = gateway outage; see F2) |
+| K5 | `_kill_ffmpeg` freed the fd number while fdsink still wrote to it | DONE (`gst_bridge/telus_gst_bridge.py`: `/dev/null` held on the number) |
+| K6 | `services.yaml` described `send_command` wrongly | DONE (`services.yaml`) |
+| K7 | Tokens written to the config entry only at setup | DECLINED (the premise needs TELUS to rotate refresh tokens, which nothing shows; the fix would force a full password login on every start) |
+| K8 | Camera test copied into five files | DONE (`entity.py`: `is_camera()`) |

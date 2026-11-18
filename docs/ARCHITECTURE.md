@@ -29,6 +29,15 @@ x-unified-correlation-id: <uuid per request>
 > retries on **both** 401 and 403 — without this, polling silently dies and
 > every entity goes *Unavailable*.
 
+When the refresh fails the client logs in again with the stored password. A
+4xx on that credentials POST (except 408/429) counts as a rejection: polling
+stops, Home Assistant shows a reauth prompt, and the client sends TELUS nothing
+further until it is answered or the entry is reloaded. Any other failure of the
+login (408, 429, 5xx, timeout or connection error at idpurl, the credentials
+POST or acr/token) counts as an outage: polling continues and logins for that
+username pause for 5 minutes. The pause is kept per username at module level,
+so a setup retry or reload, which builds a new client, does not shorten it.
+
 ## Devices
 
 - `GET /presentation-management/household/{householdId}/devices`
@@ -98,8 +107,11 @@ rather than a stalled muxer or a changed track count. The bridge is **keyed by
 device id**, so one container serves multiple cameras, each on its own
 MediaMTX path (`telus_<deviceId>`). A watchdog restarts a session whose video
 has gone stale, reconnecting with the stored credentials when they're still
-valid, else waiting for HA to supply fresh ones (sessions run for hours; the
-old ~10-minute cap is no longer observed). The control API accepts only AWS
+valid, else waiting for HA to supply fresh ones: every enabled camera entity
+watches the bridge's `/health` and, while TELUS reports the camera online and
+the bridge has no healthy session for it, posts a new `/start` on its own, at
+most one per 5 minutes (one per 150 s once the bridge has given up). Sessions
+run for hours; the old ~10-minute cap is no longer observed. The control API accepts only AWS
 Kinesis Video signaling endpoints and, with `BRIDGE_TOKEN` set, only callers
 presenting the shared secret.
 
@@ -109,8 +121,6 @@ presenting the shared secret.
   (free the viewer slot + upload bandwidth) — detect readers via the MediaMTX
   API.
 - **Audio** is in the stream (AAC, from the camera's Opus mixed with silence;
-  see `gst_bridge/README` knobs `ENABLE_AUDIO`, `AUDIO_GAIN_DB`,
-  `AUDIO_MIX_LATENCY_MS`).
+  see "gst_bridge tuning knobs" in `README.md`: `ENABLE_AUDIO`,
+  `AUDIO_GAIN_DB`, `AUDIO_MIX_LATENCY_MS`).
 - **Events** come from the 30 s device poll; MQTT would make them real-time.
-- **Clips**: `/video_interval` resources carry `kvsBundle` references to
-  recorded clips — not yet exposed.
