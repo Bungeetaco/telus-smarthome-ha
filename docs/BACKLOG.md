@@ -1,6 +1,6 @@
 # Backlog — review and audit findings with their status
 
-**Status 2026-11-18: no row is OPEN.** Every row is DONE, DECLINED or OBSOLETE; the rows of the "2026-11-17 audit" section at the end that still carry an unverified point say exactly what would confirm it (a cloud payload or a click in a running Home Assistant). New findings go here as new rows.
+**Status 2026-12-20: one row is OPEN (L1, the bridge on Debian 13).** Every other row is DONE, DECLINED or OBSOLETE; the rows of the "2026-11-17 audit" section that still carry an unverified point say exactly what would confirm it (a cloud payload or a click in a running Home Assistant). New findings go here as new rows.
 
 Source: four independent reviews (correctness, security, operability, media
 pipeline) of `gst_bridge/` and the bridge-facing parts of the integration on
@@ -203,3 +203,17 @@ unwanted.
 | K6 | `services.yaml` described `send_command` wrongly | DONE (`services.yaml`) |
 | K7 | Tokens written to the config entry only at setup | DECLINED (the premise needs TELUS to rotate refresh tokens, which nothing shows; the fix would force a full password login on every start) |
 | K8 | Camera test copied into five files | DONE (`entity.py`: `is_camera()`) |
+
+## 2026-12-20 upstream refresh
+
+The parent repository (akramercury/telus-smarthome-ha) is unchanged at 0.7.1, the
+fork's merge base, so there was nothing to take from it. MediaMTX went to 1.22.1
+the same day (CHANGELOG 0.15.1). The integration has no Python requirements.
+
+| # | Item | Status |
+|---|------|--------|
+| L1 | Bridge still on Debian 12 (bookworm, oldstable): GStreamer 1.22.0, ffmpeg 5.1.9, Python 3.11.2 | **OPEN.** Tried on `debian:trixie-slim` (GStreamer 1.26.2, ffmpeg 7.1.6, Python 3.13.5, python3-aiohttp 3.11.16). The bridge suite passes 40/40 there and the integration suite 20/20, but against the real doorbell (2026-12-20 19:39:50-19:41:28 UTC, image stamped b3148c8, then rolled back) the session looked healthy and was not: SDP answer normal (`nack`, `nack pli`), both pads added, `/health` `healthy: true`, `secs_since_frame: 0.0`, yet after 80 s `rtp_restamped` was 1,697 and `video_bytes` 1.35 MB. Bookworm on the same camera minutes later: about 460 RTP packets/s and 475 kB/s of video. MediaMTX's SDP for the path had no `sprop-parameter-sets`, ffprobe read `h264, profile unknown, 0x0`, Frigate 0 fps. Ruled out offline, each on both images with identical results: ffmpeg 7.1 publishing an SPS-fronted TS; `VIDEO_BRANCH` + `MUX_CHAIN` on 20 s of this camera's own H.264 (SPS, PPS in front of every IDR, one IDR per 30 frames); the real `GstSession` (gates, `_Pll`, its ffmpeg) fed that recording paced at 30 fps with arrival-time stamps, published to a scratch MediaMTX. So the fault is in what only the camera exercises: webrtcbin / rtpbin / libnice 1.26 receiving from KVS (candidates: RTX or NACK handling, the jitterbuffer holding packets, RTCP feedback the camera throttles on). **Not captured during the trial and needed next time:** `arrival_hist.jb_in` (do the packets reach the jitterbuffer at all?), `GST_DEBUG=rtpjitterbuffer:5,rtpsession:5,webrtcbin:5` to the `/tmp` tmpfs, and the selected ICE candidate pair. Each attempt darkens the doorbell for the length of the trial. No deadline pressure: bookworm has LTS security support until mid-2028. |
+| L2 | `/health` reported `healthy: true` with almost no video for 80 s | **OPEN (found with L1).** The heartbeat is the probe on fdsink's sink pad, and the mixer's silence track keeps buffers flowing through the muxer while the video is starved, so neither the stale watchdog nor `healthy` saw it. Proposed: a per-session video byte-rate floor (for example under 20 kB/s over 30 s once `_kf_seen`) as a `degraded` reason and a stale condition. Not done here: the threshold needs this camera's night-time minimum from real traces first. |
+| L3 | hassfest: manifest key order, brand image names and sizes | DONE (0.15.1: keys sorted; `logo.png` 640x180, `logo@2x.png` 1280x360; `icon.svg` moved to `docs/`). `Invalid integrations: 0` with `ghcr.io/home-assistant/hassfest` of 2026-12-20. |
+| L4 | Integration against Home Assistant 2026.12.3 | DONE, no change needed: deployed copy byte-identical to the repository, no deprecation or error line from it across two restarts, every module imports on 2026.12.3 (Python 3.14.10), `tests/` 20/20 in that image. |
+| L5 | Debian base digest two point releases behind | DONE (0.15.1: `bookworm-slim` digest refreshed; 37 packages newer than the image deployed since 2026-11-18, among them libc6, libexpat1, zlib1g, libde265; GStreamer, ffmpeg and libnice unchanged). |

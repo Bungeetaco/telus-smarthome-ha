@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="custom_components/telus_smarthome_plus/brand/logo.png" alt="TELUS SmartHome+ for Home Assistant" width="680">
+<img src="custom_components/telus_smarthome_plus/brand/logo@2x.png" alt="TELUS SmartHome+ for Home Assistant" width="680">
 
 ### Bring your TELUS SmartHome+ cameras and devices into Home Assistant — live video, AI detections, sensors and all — without giving up the TELUS app.
 
@@ -177,9 +177,12 @@ The logo and icon ship **with the integration**, in
 custom_components/telus_smarthome_plus/brand/
 ├── icon.png      # 256×256
 ├── icon@2x.png   # 512×512
-├── logo.png      # wide banner
-└── icon.svg      # vector source
+├── logo.png      # wide banner, 640×180
+└── logo@2x.png   # wide banner, 1280×360
 ```
+
+The vector source of the icon is [`docs/icon.svg`](docs/icon.svg); hassfest
+rejects any other file name in `brand/`.
 
 Since **Home Assistant 2026.3**, custom integrations serve their own brand
 images locally from this `brand/` folder — they override the brands CDN, so the

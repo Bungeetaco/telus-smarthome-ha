@@ -1,7 +1,9 @@
 # Pinned by digest (Debian stable point releases are the pin; per-package
 # versions would break on the next security update). Refresh with:
 #   docker buildx imagetools inspect debian:bookworm-slim --format '{{.Manifest.Digest}}'
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS base
+# Still bookworm on purpose: on trixie (GStreamer 1.26.2) the suite passes but
+# the real camera's RTP all but stops arriving (docs/BACKLOG.md, row L1).
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS base
 # gstreamer1.0-libav is NOT in the data path (opusdec is in -base, the RTP
 # depayloaders in -good, webrtcbin in -bad) and pulled ~150 MB of codecs.
 # gstreamer1.0-plugins-ugly (x264enc, used only by tests/ to synthesise an RTP

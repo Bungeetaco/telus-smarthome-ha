@@ -6,6 +6,34 @@ breaking changes between minor versions until the API surface stabilizes.
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-20
+
+Upstream refresh. The parent repository has nothing new (still 0.7.1). No
+integration code changed; a Home Assistant restart is only needed to pick up
+the manifest version.
+
+### Changed (bridge)
+- **MediaMTX 1.9.3 -> 1.22.1.** 1.22 adds a MoQ listener that is on by
+  default on every interface (TCP/UDP 8892, UDP 8893): `MTX_MOQ: "no"`.
+  `MTX_PROTOCOLS` is now `MTX_RTSPTRANSPORTS` (the old name still works but
+  warns).
+- **Debian base digest refreshed** (`bookworm-slim`, 12.15). 37 packages are
+  newer than in the image built on 2026-11-18, among them libc6, libexpat1,
+  zlib1g and libde265. GStreamer 1.22.0, ffmpeg 5.1.9 and libnice are the
+  same builds.
+- **Not moved to Debian 13 (trixie).** Tried and rolled back: the suite
+  passes on GStreamer 1.26.2 / ffmpeg 7.1.6, but the real camera's RTP all
+  but stops arriving (1,697 packets in 80 s against about 460 per second)
+  while `/health` still says healthy. Evidence and what was ruled out:
+  `docs/BACKLOG.md` rows L1 and L2.
+
+### Fixed (integration)
+- **hassfest passes** (1 error, 2 warnings before): manifest keys in the
+  required order; `brand/logo.png` is now 640x180 with the former 1280x360
+  image as `brand/logo@2x.png` (shortest side 128-256 px, 256-512 px for
+  `@2x`); `icon.svg` moved to `docs/`, because `brand/` may only hold the
+  PNG names Home Assistant serves.
+
 ## [0.15.0] — 2026-11-18
 
 Findings of the 2026-11-17 audit; one row per finding with its status is in
