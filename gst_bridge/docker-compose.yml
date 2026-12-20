@@ -4,7 +4,7 @@
 # leak) it is capped and auto-restarted instead of eating the host.
 services:
   mediamtx:
-    image: bluenviron/mediamtx:1.9.3
+    image: bluenviron/mediamtx:1.22.1
     restart: unless-stopped
     network_mode: host
     init: true
@@ -14,7 +14,8 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     environment:
-      MTX_PROTOCOLS: tcp
+      # 'protocols' was renamed; 1.22 still accepts the old name but warns.
+      MTX_RTSPTRANSPORTS: tcp
       # The bridge publishes and HA/Frigate read over RTSP only. MediaMTX's
       # other listeners default to ON, on every interface, with anonymous
       # read AND publish (RTMP 1935, HLS 8888, WebRTC 8889, SRT 8890).
@@ -22,6 +23,9 @@ services:
       MTX_HLS: "no"
       MTX_WEBRTC: "no"
       MTX_SRT: "no"
+      # MoQ (new in the 1.2x line) also defaults to ON on every interface:
+      # TCP/UDP 8892 and UDP 8893.
+      MTX_MOQ: "no"
     mem_limit: 256m
     memswap_limit: 256m        # no swap: hitting the limit => OOM-kill => restart
     cpus: 1.0
