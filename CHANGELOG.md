@@ -6,6 +6,11 @@ breaking changes between minor versions until the API surface stabilizes.
 
 ## [Unreleased]
 
+### Changed (bridge)
+- **MediaMTX 1.22.1 -> 1.23.0.** No configuration change: its new web UI is off
+  by default. Checked on the live doorbell: one listener (loopback RTSP), 300
+  video frames in 10 s, audio present.
+
 ## [0.15.1] — 2026-12-20
 
 Upstream refresh. The parent repository has nothing new (still 0.7.1). No
